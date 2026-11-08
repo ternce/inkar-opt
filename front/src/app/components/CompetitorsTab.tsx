@@ -913,6 +913,7 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
   const [externalCandidateResults, setExternalCandidateResults] = useState<CodeMappingCandidate[]>([]);
   const [isLoadingCandidates, setIsLoadingCandidates] = useState(false);
   const [isSearchingExternal, setIsSearchingExternal] = useState(false);
+  const [isExportingMappings, setIsExportingMappings] = useState(false);
   const [externalSearchState, setExternalSearchState] = useState<'idle' | 'success' | 'empty' | 'error' | 'timeout'>('idle');
   const [externalSearchMessage, setExternalSearchMessage] = useState('');
 
@@ -1098,6 +1099,38 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
     } finally {
       if (controller && mappingRequestRef.current === controller) mappingRequestRef.current = null;
       if (mappingRequestKeyRef.current === requestKey) mappingRequestKeyRef.current = '';
+    }
+  };
+
+  const exportCodeMappings = async () => {
+    setIsExportingMappings(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/competitors/code-mappings/export.xlsx');
+      if (!res.ok) {
+        const text = await res.text();
+        const data = parseJsonOrNull(text);
+        throw new Error(data?.detail || text || 'Не удалось выгрузить таблицу соответствия');
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename\*=UTF-8''([^;]+)/);
+      const filename = match ? decodeURIComponent(match[1]) : 'SAP_Provisor_mappings.xlsx';
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success('Таблица соответствия выгружена');
+    } catch (e: any) {
+      const message = e?.message || 'Не удалось выгрузить таблицу соответствия';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setIsExportingMappings(false);
     }
   };
 
@@ -1996,6 +2029,16 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
             </p>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:flex">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isExportingMappings}
+              onClick={() => void exportCodeMappings()}
+            >
+              <FileDown className={`mr-2 h-4 w-4 ${isExportingMappings ? 'animate-pulse' : ''}`} />
+              {isExportingMappings ? 'Выгрузка...' : 'Скачать таблицу соответствия'}
+            </Button>
             {[
               ['global', 'Все ЦФ / Global'],
               ['current', `ЦФ ${formatCode}`],
