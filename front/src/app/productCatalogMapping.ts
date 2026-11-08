@@ -5,6 +5,18 @@ export type ProductCatalogMappingRow = {
   platform?: string;
 };
 
+export type ProductCatalogAssortment = 'active' | 'all';
+
+export const PRODUCT_CATALOG_DEFAULT_ASSORTMENT: ProductCatalogAssortment = 'active';
+
+export const PRODUCT_CATALOG_ASSORTMENT_OPTIONS: ReadonlyArray<{
+  value: ProductCatalogAssortment;
+  label: string;
+}> = [
+  { value: 'active', label: 'Аналитика: с остатком' },
+  { value: 'all', label: 'Управление: весь каталог' },
+];
+
 export type ProductCatalogMappingCandidate = {
   platform?: string;
   itemId?: number | null;

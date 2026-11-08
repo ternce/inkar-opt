@@ -46,14 +46,23 @@ def _job(db, branch: str) -> ReferenceImportJob:
     return row
 
 
-def _publish(db, branch: str, rows: list[tuple[Product, str]], *, source: str = "manual", carried: int = 0):
+def _publish(db, branch: str, rows: list[tuple[Product, str | None]], *, source: str = "manual", carried: int = 0):
     branch = canonical_branch_id(branch)
     snapshot = publish_stock_snapshot(
         db,
         branch_id=branch,
         source_type=source,
         effective_date=date(2026, 10, 21),
-        rows=[CanonicalStockRow(product.code, product.code, product.id, Decimal(quantity), {}) for product, quantity in rows],
+        rows=[
+            CanonicalStockRow(
+                product.code,
+                product.code,
+                product.id,
+                Decimal(quantity) if quantity is not None else None,
+                {},
+            )
+            for product, quantity in rows
+        ],
         import_job=_job(db, branch),
         metadata={"carried_forward_product_count": carried},
     )
@@ -221,4 +230,72 @@ def test_price_format_reference_branch_and_explicit_legacy_stock_scope():
         db=db, assortment="active", branch_id="Legacy", include_legacy_stock=False
     )
     assert legacy_off["metrics"][0]["total"] == 0
+    db.close()
+
+
+def test_active_assortment_excludes_non_positive_stock_and_counts_mapped_product_once():
+    db = _session()
+    positive = Product(code="21".zfill(18), name="Positive", cost=1)
+    zero = Product(code="22".zfill(18), name="Zero", cost=1)
+    negative = Product(code="23".zfill(18), name="Negative", cost=1)
+    missing = Product(code="24".zfill(18), name="Null", cost=1)
+    db.add_all([positive, zero, negative, missing])
+    db.flush()
+    upsert_code_mapping(
+        db=db,
+        platform="provisor",
+        product=positive,
+        source_payload={"source_match_key": "provisor:positive-a", "source_name": "Positive A"},
+        status="mapped",
+    )
+    upsert_code_mapping(
+        db=db,
+        platform="vidman",
+        product=positive,
+        source_payload={"source_match_key": "vidman:positive-b", "source_name": "Positive B"},
+        status="mapped",
+    )
+    _publish(db, "Алматы", [(positive, "5"), (zero, "0"), (negative, "-2"), (missing, None)])
+
+    active = list_product_catalog_code_mappings(
+        db=db,
+        assortment="active",
+        branch_id="Алматы",
+        platform="all",
+    )
+    assert active["metrics"][0]["total"] == 1
+    assert active["metrics"][0]["mapped"] == 1
+    assert active["metrics"][0]["coveragePercent"] == 100
+    assert active["pagination"]["total"] == 1
+    assert [row["productId"] for row in active["items"]] == [positive.id]
+
+    full_catalog = list_product_catalog_code_mappings(
+        db=db,
+        assortment="all",
+        platform="all",
+    )
+    assert full_catalog["metrics"][0]["total"] == 4
+    assert full_catalog["metrics"][0]["mapped"] == 1
+    db.close()
+
+
+def test_active_assortment_handles_empty_active_snapshot():
+    db = _session()
+    db.add(Product(code="31".zfill(18), name="Catalog only", cost=1))
+    db.flush()
+    _publish(db, "Алматы", [])
+
+    result = list_product_catalog_code_mappings(
+        db=db,
+        assortment="active",
+        branch_id="Алматы",
+        platform="all",
+    )
+    assert result["metrics"][0]["total"] == 0
+    assert result["metrics"][0]["mapped"] == 0
+    assert result["metrics"][0]["review"] == 0
+    assert result["metrics"][0]["unmapped"] == 0
+    assert result["metrics"][0]["coveragePercent"] == 0
+    assert result["items"] == []
+    assert result["stockScope"]["activeSnapshots"][0]["sourceType"] == "manual"
     db.close()
