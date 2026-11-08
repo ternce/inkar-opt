@@ -309,6 +309,7 @@ from .services.competitors.code_mappings import (
     search_competitor_items_for_mapping as search_competitor_items_for_mapping_service,
     upsert_code_mapping,
 )
+from .services.competitors.mapping_export import build_sap_provisor_mapping_export
 from .services.provisor_candidate_search import official_external_search, official_product_candidates
 from .services.provisor_goods import ProvisorGoodsError
 from .services.sap_provisor_matching import (
@@ -7924,6 +7925,20 @@ def get_competitor_code_mappings(
         source_q=source_q,
         product_q=product_q,
         limit=limit,
+    )
+
+
+@app.get("/api/competitors/code-mappings/export.xlsx")
+def export_sap_provisor_code_mappings(
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(get_current_user),
+):
+    content = build_sap_provisor_mapping_export(db)
+    filename = "SAP_Provisor_mappings.xlsx"
+    return StreamingResponse(
+        iter([content]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
     )
 
 
