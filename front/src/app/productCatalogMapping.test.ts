@@ -5,6 +5,8 @@ import {
   buildProductCatalogCandidateUrl,
   buildProductCatalogMappingPayload,
   canConfirmProductCatalogMapping,
+  PRODUCT_CATALOG_ASSORTMENT_OPTIONS,
+  PRODUCT_CATALOG_DEFAULT_ASSORTMENT,
 } from './productCatalogMapping.ts';
 
 const row = { productId: 3, status: 'review', platform: 'provisor' };
@@ -66,4 +68,12 @@ test('row candidate loading uses dedicated product-catalog candidate endpoint', 
     buildProductCatalogCandidateUrl(6177, 'provisor', 'INKAR', true),
     '/api/competitors/code-mappings/product-catalog/6177/candidates?platform=provisor&limit=5&format_code=INKAR',
   );
+});
+
+test('matching analytics defaults to positive-stock assortment', () => {
+  assert.equal(PRODUCT_CATALOG_DEFAULT_ASSORTMENT, 'active');
+});
+
+test('full-catalog management remains an explicit available mode', () => {
+  assert.deepEqual(PRODUCT_CATALOG_ASSORTMENT_OPTIONS.map((option) => option.value), ['active', 'all']);
 });

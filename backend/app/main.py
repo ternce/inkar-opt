@@ -7971,7 +7971,7 @@ def get_competitor_code_mappings_product_catalog(
     include_candidates: bool = Query(True),
     task_scope: str = Query(""),
     assignee_user_id: int | None = Query(None),
-    assortment: str = Query("all"),
+    assortment: str = Query("active"),
     branch_id: str = Query(""),
     all_branches: bool = Query(False),
     include_legacy_stock: bool = Query(True),

@@ -20,7 +20,14 @@ import {
   usefulSourceTimestamp,
 } from '../competitorTimestamps';
 import { emitDisplayFallback } from '../competitorAssignmentSources';
-import { buildProductCatalogCandidateUrl, buildProductCatalogMappingPayload, canConfirmProductCatalogMapping } from '../productCatalogMapping';
+import {
+  buildProductCatalogCandidateUrl,
+  buildProductCatalogMappingPayload,
+  canConfirmProductCatalogMapping,
+  PRODUCT_CATALOG_ASSORTMENT_OPTIONS,
+  PRODUCT_CATALOG_DEFAULT_ASSORTMENT,
+  type ProductCatalogAssortment,
+} from '../productCatalogMapping';
 import { SUPPORTED_CITIES } from '../supportedCities';
 
 type Platform = 'all' | 'provisor' | 'vidman';
@@ -894,7 +901,7 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
   const [sourceCoverage, setSourceCoverage] = useState<SourceCoverage[]>([]);
   const [stockScope, setStockScope] = useState<StockScope | null>(null);
   const [ambiguousProvisorProductCount, setAmbiguousProvisorProductCount] = useState(0);
-  const [mappingAssortment, setMappingAssortment] = useState<'all' | 'active'>('all');
+  const [mappingAssortment, setMappingAssortment] = useState<ProductCatalogAssortment>(PRODUCT_CATALOG_DEFAULT_ASSORTMENT);
   const [mappingBranch, setMappingBranch] = useState(branch || '__all__');
   const [mappingBranches, setMappingBranches] = useState<Array<{ id: string; name: string }>>([]);
   const [selectedRow, setSelectedRow] = useState<CodeMappingRow | null>(null);
@@ -1181,6 +1188,12 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
       .then((response) => response.ok ? response.json() : [])
       .then((data) => setMappingBranches(Array.isArray(data) ? data : []));
   }, []);
+
+  useEffect(() => {
+    setMappingBranch(branch || '__all__');
+    setMappingPage(1);
+    setSelectedRow(null);
+  }, [branch]);
 
   useEffect(() => {
     if (currentUser.role !== 'admin') return;
@@ -2039,17 +2052,28 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
           </div>
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-gray-100 pt-4">
-          <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-800">
-            <Checkbox
-              checked={mappingAssortment === 'active'}
-              onCheckedChange={(checked) => {
-                setMappingAssortment(checked === true ? 'active' : 'all');
-                setMappingPage(1);
-                setSelectedRow(null);
-              }}
-            />
-            Только активный ассортимент
-          </label>
+          <div className="flex flex-wrap gap-2" aria-label="Режим аналитики сопоставлений">
+            {PRODUCT_CATALOG_ASSORTMENT_OPTIONS.map((option) => (
+              <Button
+                key={option.value}
+                type="button"
+                variant={mappingAssortment === option.value ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => {
+                  setMappingAssortment(option.value);
+                  setMappingPage(1);
+                  setSelectedRow(null);
+                }}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+          {mappingAssortment === 'active' ? (
+            <span className="text-xs text-gray-500">Счётчики учитывают только товары с эффективным остатком больше нуля.</span>
+          ) : (
+            <span className="text-xs font-medium text-amber-700">Режим полного каталога: счётчики включают товары без остатка.</span>
+          )}
           <Select
             value={mappingBranch}
             onValueChange={(value) => { setMappingBranch(value); setMappingPage(1); setSelectedRow(null); }}
