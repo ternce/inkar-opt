@@ -19,4 +19,4 @@
 
 Do not combine approval of this checklist with authorization to run production access, migrations, corrections or generation.
 
-> The table below records the previous audit. The clean release-candidate rehearsal is on HOLD. See [rehearsal results](PHASE_1_6_REHEARSAL.md) and [operator handoff](PHASE_1_6_OPERATOR_HANDOFF.md).
+> The table below records the previous audit. The clean release-candidate rehearsal is on HOLD. See [stabilization results](PHASE_1_6_STABILIZATION.md), [original rehearsal](PHASE_1_6_REHEARSAL.md), and [operator handoff](PHASE_1_6_OPERATOR_HANDOFF.md).
