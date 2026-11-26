@@ -3317,12 +3317,22 @@ def test_percentile_rows_endpoint_returns_all_rows_and_counters():
             "coveragePercent": 50.0,
         }
 
-        medservice = client.get("/api/competitors/percentile-rows?format_code=PCT-API&region=Almaty&competitor=Medservice&page_size=100")
+        medservice = client.get(
+            "/api/competitors/percentile-rows",
+            params={"format_code": "PCT-API", "region": "Almaty", "competitor": "Medservice"},
+        )
         assert medservice.status_code == 200
         medservice_payload = medservice.json()
-        assert medservice_payload["selectedCompetitor"] == "Emiti"
-        medservice_row = {row["sku"]: row for row in medservice_payload["items"]}["PCT-API-WITH"]
-        assert round(float(medservice_row["percentiles"]["10"]), 3) == 687.0
+        assert medservice_payload["selectedRegion"] == "Almaty"
+        assert medservice_payload["selectedCompetitor"] == "Medservice"
+        assert len(medservice_payload["priceColumns"]) == 1
+        medservice_rows = {row["sku"]: row for row in medservice_payload["items"]}
+        medservice_row = medservice_rows["PCT-API-WITH"]
+        assert medservice_row["percentiles"] == dict.fromkeys(("10", "20", "30", "40", "60"), 1.0)
+        assert medservice_row["competitorCount"] == 1
+        missing_row = medservice_rows["PCT-API-WITHOUT"]
+        assert all(value is None for value in missing_row["percentiles"].values())
+        assert missing_row["competitorCount"] == 0
 
         astana = client.get("/api/competitors/percentile-rows?format_code=PCT-API&region=Astana&competitor=Emiti&page_size=100")
         assert astana.status_code == 200
@@ -3332,23 +3342,39 @@ def test_percentile_rows_endpoint_returns_all_rows_and_counters():
         app.dependency_overrides.pop(get_db, None)
 
 
-def test_percentile_rows_endpoint_falls_back_when_stale_generated_list_filters_are_sent():
+@pytest.mark.parametrize(
+    ("filters", "expected_region", "expected_p10", "expected_offer_count"),
+    [
+        pytest.param({}, "Almaty", 687.0, 5, id="default-group"),
+        pytest.param(
+            {"region": "Astana", "competitor": "Medservice"},
+            "Astana", 999.0, 1, id="competitor-missing-in-requested-region",
+        ),
+        pytest.param(
+            {"region": "888_Almaty_2026-07-01_wf44", "competitor": "888_Almaty_2026-07-01_wf44"},
+            "Almaty", 687.0, 5, id="stale-generated-list-filters",
+        ),
+    ],
+)
+def test_percentile_rows_endpoint_uses_available_group_when_selection_is_absent_or_unavailable(
+    filters, expected_region, expected_p10, expected_offer_count,
+):
     client = _percentile_client_with_rows()
     try:
         response = client.get(
-            "/api/competitors/percentile-rows"
-            "?format_code=PCT-API&region=888_Almaty_2026-07-01_wf44&competitor=888_Almaty_2026-07-01_wf44&page_size=100"
+            "/api/competitors/percentile-rows",
+            params={"format_code": "PCT-API", **filters},
         )
         assert response.status_code == 200
         payload = response.json()
         by_sku = {row["sku"]: row for row in payload["items"]}
 
-        assert payload["selectedRegion"] == "Almaty"
+        assert payload["selectedRegion"] == expected_region
         assert payload["selectedCompetitor"] == "Emiti"
         assert payload["total"] == 2
-        assert len(payload["priceColumns"]) == 5
-        assert round(float(by_sku["PCT-API-WITH"]["percentiles"]["10"]), 3) == 687.0
-        assert by_sku["PCT-API-WITH"]["competitorCount"] == 5
+        assert len(payload["priceColumns"]) == expected_offer_count
+        assert float(by_sku["PCT-API-WITH"]["percentiles"]["10"]) == pytest.approx(expected_p10)
+        assert by_sku["PCT-API-WITH"]["competitorCount"] == expected_offer_count
     finally:
         app.dependency_overrides.pop(get_db, None)
 
