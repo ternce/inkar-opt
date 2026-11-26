@@ -17,6 +17,8 @@ from typing import Any, Iterable, Mapping, Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..provisor_identity import provisor_product_expr
+
 from ...models import (
     CompetitorMatchSnapshotItem,
     CompetitorPrice,
@@ -148,14 +150,20 @@ def compare_records(
 def compare_legacy_and_shadow_matches(
     *, db: Session, competitor_price_list_id: int, snapshot_id: int
 ) -> DifferentialReport:
-    """Compare current legacy decisions with a snapshot by logical source row."""
+    """Compare current price-eligible decisions with a snapshot by logical source row."""
 
     product_codes = dict(db.execute(select(Product.id, Product.code)).all())
+    item_model = CompetitorPriceListItem
+    source = db.get(CompetitorPriceList, int(competitor_price_list_id))
+    eligible_product = (
+        provisor_product_expr(item_model)
+        if source is not None and source.source_type == "provisor" else item_model.product_id
+    )
     legacy_items = {
-        int(item.id): item
-        for item in db.scalars(
-            select(CompetitorPriceListItem).where(
-                CompetitorPriceListItem.price_list_id == int(competitor_price_list_id)
+        int(item.id): (item, product_id)
+        for item, product_id in db.execute(
+            select(item_model, eligible_product).where(
+                item_model.price_list_id == int(competitor_price_list_id)
             )
         )
     }
@@ -163,12 +171,12 @@ def compare_legacy_and_shadow_matches(
     for row in iter_legacy_source_rows(
         db=db, competitor_price_list_id=int(competitor_price_list_id)
     ):
-        item = legacy_items[int(row.values["legacy_source_item_id"])]
+        item, product_id = legacy_items[int(row.values["legacy_source_item_id"])]
         legacy.append({
             "sourceRowKey": row.source_row_key,
             "duplicateOrdinal": row.duplicate_ordinal,
-            "productId": item.product_id,
-            "productCode": product_codes.get(item.product_id),
+            "productId": product_id,
+            "productCode": product_codes.get(product_id),
             "sourceGoodsId": item.provisor_goods_id,
             "sourceDistributorGoodsId": str(item.distributor_goods_id or ""),
             "competitorPrice": item.distributor_price,

@@ -2,17 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session
 
 from ...models import (
     CompetitorPriceList,
+    CompetitorPriceListItem,
     CompetitorSourceVersion,
-    CompetitorSourceVersionItem,
     PriceFormatCompetitorAssignment,
 )
 from ..competitor_assignments import get_assigned_competitor_price_lists
 from ..competitor_source_config import MULTI_PRICE_PERCENTILE_MODE, effective_percentile_mode
+from ..provisor_identity import REFERENCE_FILIAL_IDS, identifying_goods_expr, sku_expr
 from .dependencies import (
     DependencyVector,
     build_dependency_vector,
@@ -79,18 +80,26 @@ def _physical_source_ids(*, db: Session, price_format_id: int) -> tuple[int, ...
 def _reference_sources(
     *, db: Session, source_ids: tuple[int, ...]
 ) -> tuple[MatchingReferenceSource, ...]:
-    if not source_ids:
+    if not source_ids or db.scalar(
+        select(CompetitorPriceList.id)
+        .where(CompetitorPriceList.id.in_(source_ids), CompetitorPriceList.source_type == "provisor")
+        .limit(1)
+    ) is None:
         return ()
-    # Local import avoids the competitor_matching -> materialization -> context
-    # module cycle while keeping this identity tied to the legacy constant.
-    from ..competitor_matching import PROVISOR_REFERENCE_FILIAL_IDS
-
-    reference_ids = tuple(int(value) for value in PROVISOR_REFERENCE_FILIAL_IDS)
+    # A reference write can be vetoed by evidence from either filial outside
+    # this format's cohort. Include that evidence when the cohort can fill IDs.
+    cohort_item = CompetitorPriceListItem.__table__.alias("reference_cohort_item")
+    cohort_skus = select(sku_expr(cohort_item.c.distributor_goods_id)).where(
+        cohort_item.c.price_list_id.in_(source_ids),
+        cohort_item.c.filial_id.in_(REFERENCE_FILIAL_IDS),
+        identifying_goods_expr(cohort_item.c.provisor_goods_id, cohort_item.c.name),
+    )
     rows = db.execute(
         select(
             CompetitorPriceList.id,
             CompetitorSourceVersion.id,
             CompetitorSourceVersion.content_sha256,
+            CompetitorPriceList.updated_at,
         )
         .join(
             CompetitorSourceVersion,
@@ -99,24 +108,28 @@ def _reference_sources(
             isouter=True,
         )
         .where(
-            CompetitorPriceList.id.in_(source_ids),
             CompetitorPriceList.source_type == "provisor",
             exists().where(
-                CompetitorSourceVersionItem.source_version_id
-                == CompetitorSourceVersion.id,
-                CompetitorSourceVersionItem.filial_id.in_(reference_ids),
-                CompetitorSourceVersionItem.provisor_goods_id.is_not(None),
+                CompetitorPriceListItem.price_list_id == CompetitorPriceList.id,
+                CompetitorPriceListItem.filial_id.in_(REFERENCE_FILIAL_IDS),
+                identifying_goods_expr(CompetitorPriceListItem.provisor_goods_id, CompetitorPriceListItem.name),
+                or_(
+                    CompetitorPriceList.id.in_(source_ids),
+                    sku_expr(CompetitorPriceListItem.distributor_goods_id).in_(cohort_skus),
+                ),
             ),
         )
         .order_by(CompetitorPriceList.id.asc())
     ).all()
+    if not any(source_id in source_ids for source_id, _version_id, _digest, _updated_at in rows):
+        return ()
     return tuple(
         MatchingReferenceSource(
             source_id=int(source_id),
             source_version_id=int(version_id) if version_id is not None else None,
-            content_sha256=str(content_sha256 or ""),
+            content_sha256=str(content_sha256 or f"unpublished:{updated_at}"),
         )
-        for source_id, version_id, content_sha256 in rows
+        for source_id, version_id, content_sha256, updated_at in rows
     )
 
 

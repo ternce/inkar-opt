@@ -21,12 +21,15 @@ from ...models import (
     CompetitorPriceListItem,
     CompetitorSourceVersion,
     CompetitorSourceVersionItem,
+    Product,
 )
 from ...timezone import now_kz_naive
+from ..provisor_identity import provisor_materialization_product_expr
 from ..competitor_matching import (
     _product_indexes,
     _sync_provisor_reference_mapping_from_items,
     rematch_price_list_items_by_product,
+    provisor_offer_has_compatible_identity,
 )
 from ..pricing_workflow.locks import acquire_transaction_write_locks
 from .capture import (
@@ -365,6 +368,11 @@ def build_shadow_snapshot(
     ):
         raise ShadowSnapshotConflict("active source content no longer matches the immutable version")
 
+    source_list = db.get(CompetitorPriceList, int(source_version.competitor_price_list_id))
+    if source_list is not None and source_list.source_type == "provisor":
+        # Legacy source versions can carry promoted fuzzy decisions.
+        preserve_authoritative_decisions = False
+
     version_items = db.execute(
         select(
             CompetitorSourceVersionItem.id,
@@ -469,20 +477,32 @@ def build_shadow_snapshot(
                 persist_materialized_fields=False,
             )
             if not preserve_authoritative_decisions:
-                active_items = db.scalars(
-                    select(CompetitorPriceListItem)
+                item_model = CompetitorPriceListItem
+                eligible_product = (
+                    provisor_materialization_product_expr(item_model)
+                    if price_list.source_type == "provisor" else item_model.product_id
+                )
+                active_items = db.execute(
+                    select(item_model, eligible_product, Product.name)
+                    .outerjoin(Product, Product.id == item_model.product_id)
                     .where(CompetitorPriceListItem.price_list_id == price_list.id)
                     .order_by(CompetitorPriceListItem.id.asc())
                     .execution_options(yield_per=2000, stream_results=True)
                 )
-                for item in active_items:
+                for item, eligible_product_id, product_name in active_items:
                     match_type = str(item.match_type or "unmatched")
+                    if price_list.source_type == "provisor" and eligible_product_id is not None:
+                        if not provisor_offer_has_compatible_identity(
+                            product_name or "", item.name, item.raw_name, item.distributor_goods_name,
+                        ):
+                            eligible_product_id = None
+                            match_type = "identity_conflict"
                     folded = match_type.casefold()
                     spool.connection.execute(
                         "INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             int(item.id),
-                            int(item.product_id) if item.product_id is not None else None,
+                            int(eligible_product_id) if eligible_product_id is not None else None,
                             str(item.match_key or ""),
                             match_type,
                             str(item.match_score) if item.match_score is not None else None,

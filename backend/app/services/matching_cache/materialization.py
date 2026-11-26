@@ -7,6 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 import time
+from types import SimpleNamespace
 from typing import Any, Sequence
 
 from sqlalchemy import delete, func, insert, literal, select, update, union_all
@@ -21,9 +22,11 @@ from ...models import (
     CompetitorSourceVersion,
     CompetitorSourceVersionItem,
     PriceFormatCompetitorMaterialization,
+    Product,
 )
 from ...timezone import now_kz_naive
 from ..competitor_coefficients import effective_price_coefficient
+from ..provisor_identity import ROW_MAPPING_FIELDS, provisor_materialization_product_expr
 from ..pricing_workflow.locks import (
     PricingWorkflowCapacityExceeded,
     PricingWorkflowConflict,
@@ -195,27 +198,20 @@ def _resolve_source_snapshot(
         .limit(1)
     )
     if exact is None:
-        current_snapshot_id = db.scalar(
+        current_policy_snapshot_id = db.scalar(
             select(CompetitorMatchSnapshot.id)
-            .where(CompetitorMatchSnapshot.source_version_id == int(version.id))
+            .where(
+                CompetitorMatchSnapshot.source_version_id == int(version.id),
+                CompetitorMatchSnapshot.matcher_version == vector.matcher_version,
+                CompetitorMatchSnapshot.normalization_version == vector.normalization_version,
+            )
             .limit(1)
         )
-        if current_snapshot_id is not None:
-            dependency_mismatch = db.scalar(
-                select(CompetitorMatchSnapshot.id)
-                .where(
-                    CompetitorMatchSnapshot.source_version_id == int(version.id),
-                    CompetitorMatchSnapshot.dependency_fingerprint != vector.fingerprint,
-                )
-                .limit(1)
-            )
-            if dependency_mismatch is not None:
-                _conflict(f"source {source_id} dependency revision mismatch")
-            _conflict(f"source {source_id} matcher or normalization version mismatch")
-        # A snapshot for an older immutable publication is never eligible for
-        # reuse, but it does not make the current publication corrupt.  The
-        # current version simply has no snapshot yet, so fallback mode may run
-        # the locked legacy matcher and required mode reports unavailable.
+        if current_policy_snapshot_id is not None:
+            _conflict(f"source {source_id} dependency revision mismatch")
+        # A snapshot built by a different identity policy is unavailable, just
+        # like a snapshot belonging to an earlier immutable source version.
+        # Fallback mode can use the current matcher while the cache rebuilds.
         return None
     expected_context_key = matching_context_key(vector.matching_context or {})
     if exact.matching_context_key and exact.matching_context_key != expected_context_key:
@@ -363,6 +359,37 @@ def _validate_cold_item_counts(
             )
 
 
+def _validate_provisor_snapshot_identity(db: Session, source: ResolvedSourceSnapshot) -> None:
+    from ..competitor_matching import provisor_offer_has_compatible_identity
+
+    offer = CompetitorSourceVersionItem
+    decision = CompetitorMatchSnapshotItem
+    lineage = CompetitorSourcePublicationItem
+    candidate = SimpleNamespace(
+        **{field: getattr(offer, field) for field in ROW_MAPPING_FIELDS},
+        id=lineage.physical_source_item_id,
+        price_list_id=literal(source.source_id),
+        product_id=decision.product_id,
+        match_type=decision.match_type,
+    )
+    rows = db.execute(
+        select(offer.id, Product.name, offer.name, offer.raw_name, offer.distributor_goods_name,
+               provisor_materialization_product_expr(candidate) == decision.product_id)
+        .select_from(decision)
+        .join(offer, offer.id == decision.source_version_item_id)
+        .join(lineage, lineage.source_version_item_id == offer.id)
+        .join(Product, Product.id == decision.product_id)
+        .where(decision.match_snapshot_id == source.snapshot_id,
+               lineage.source_publication_id == source.source_publication_id,
+               offer.distributor_price.is_not(None))
+        .execution_options(yield_per=2048)
+    )
+    with rows:
+        for offer_id, product_name, label, raw, distributor, linked in rows:
+            if not linked or not provisor_offer_has_compatible_identity(product_name, label, raw, distributor):
+                _conflict(f"Provisor identity conflict in snapshot {source.snapshot_id}, offer {offer_id}")
+
+
 def materialize_ready_snapshots(
     *, db: Session, price_format_id: int, assigned: Sequence[Any], read_mode: str
 ) -> CacheMaterializationResult:
@@ -411,6 +438,9 @@ def materialize_ready_snapshots(
         vector=vector,
     )
     assignment_fingerprint = _fingerprint({"sources": payload["sources"]})
+    provisor_sources = [source for source in resolved if source.source_name.startswith("provisor:")]
+    if provisor_sources:
+        payload["provisorMaterializationPolicy"] = 1
     materialization_key = _fingerprint(payload)
     existing = db.scalar(
         select(PriceFormatCompetitorMaterialization)
@@ -445,6 +475,8 @@ def materialize_ready_snapshots(
         )
 
     _validate_cold_item_counts(db=db, resolved=resolved)
+    for source in provisor_sources:
+        _validate_provisor_snapshot_identity(db, source)
     materialize_started = time.perf_counter()
     row = existing
     if row is None:

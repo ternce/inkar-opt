@@ -13,7 +13,7 @@ from ...models import CompetitorMatchDependencyRevision
 from ...timezone import now_kz_naive
 
 
-MATCHER_VERSION = "legacy-context-scoped-decisions-v5"
+MATCHER_VERSION = "legacy-context-scoped-decisions-v10-provisor-structure-guards"
 NORMALIZATION_VERSION = "legacy-drug-normalization-v1"
 
 PRODUCT_CATALOG = "product_catalog"
