@@ -155,6 +155,7 @@ from .services.competitor_assignments import (
     upsert_assignment,
 )
 from .services.competitor_coefficients import effective_price_coefficient, validate_price_coefficient
+from .services.provisor_identity import assign_primary_goods_id
 from .services.matching_cache.lifecycle import matching_cache_status
 from .services.manual_matching_assignments import (
     complete_manual_matching_task,
@@ -7891,9 +7892,12 @@ def _code_mapping_source_payload(payload: dict, platform: str, db: Session) -> d
         if price_list is None or price_list.source_type != platform:
             raise HTTPException(status_code=400, detail="competitor item platform mismatch")
         return mapping_source_payload(platform, item)
+    source_key = payload.get("sourceMatchKey") or payload.get("source_match_key")
+    if platform == "provisor" and str(source_key or "").startswith("provisor:row:"):
+        raise HTTPException(status_code=422, detail="A row-level Provisor mapping requires itemId")
     return {
         "source_external_key": payload.get("sourceExternalKey") or payload.get("source_external_key"),
-        "source_match_key": payload.get("sourceMatchKey") or payload.get("source_match_key"),
+        "source_match_key": source_key,
         "source_name": payload.get("sourceName") or payload.get("source_name") or "",
         "source_manufacturer": payload.get("sourceManufacturer") or payload.get("source_manufacturer") or "",
         "source_dosage_form": payload.get("sourceDosageForm") or payload.get("source_dosage_form") or "",
@@ -8714,20 +8718,6 @@ def create_competitor_code_mapping(
     )
 
     stage_started_at = time.perf_counter()
-    assignment = (
-        lock_manual_matching_task(db, product_id, current_user, require_unmapped=current_user.role != "admin")
-        if product_id is not None else None
-    )
-    _mapping_confirm_timing(
-        "manual_task_lock_permission_checks",
-        stage_started_at,
-        platform=platform,
-        product_id=product_id,
-        goods_id=goods_id,
-        affected_rows=1 if assignment is not None else 0,
-    )
-
-    stage_started_at = time.perf_counter()
     source_payload = _code_mapping_source_payload(payload, platform, db)
     if platform == "provisor":
         goods_id = provisor_goods_id_from_mapping_keys(
@@ -8741,6 +8731,31 @@ def create_competitor_code_mapping(
         product_id=product_id,
         goods_id=goods_id,
     )
+
+    stage_started_at = time.perf_counter()
+    assignment = (
+        lock_manual_matching_task(
+            db, product_id, current_user, require_unmapped=current_user.role != "admin",
+            provisor_goods_id=goods_id if status == "mapped" else None,
+        )
+        if product_id is not None else None
+    )
+    _mapping_confirm_timing(
+        "manual_task_lock_permission_checks",
+        stage_started_at,
+        platform=platform,
+        product_id=product_id,
+        goods_id=goods_id,
+        affected_rows=1 if assignment is not None else 0,
+    )
+
+    product_goods_id_updated = 0
+    if platform == "provisor" and status == "mapped" and product is not None and goods_id is not None:
+        try:
+            assign_primary_goods_id(db, product, goods_id, name=source_payload.get("source_name"))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        product_goods_id_updated = 1
 
     stage_started_at = time.perf_counter()
     existing_mapping = db.scalar(select(CompetitorCodeMapping).where(
@@ -8778,18 +8793,6 @@ def create_competitor_code_mapping(
     )
 
     stage_started_at = time.perf_counter()
-    product_goods_id_updated = 0
-    if platform == "provisor" and status == "mapped" and product is not None:
-        if goods_id is not None:
-            product.provisor_goods_id = goods_id
-            product_goods_id_updated = 1
-        else:
-            item_id = payload.get("itemId") or payload.get("item_id")
-            source_item = db.get(CompetitorPriceListItem, int(item_id)) if item_id not in (None, "") else None
-            if source_item is not None and source_item.provisor_goods_id is not None:
-                goods_id = int(source_item.provisor_goods_id)
-                product.provisor_goods_id = goods_id
-                product_goods_id_updated = 1
     _mapping_confirm_timing(
         "product_provisor_goods_id_update",
         stage_started_at,

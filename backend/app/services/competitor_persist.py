@@ -13,6 +13,7 @@ from .pricing_workflow.locks import acquire_transaction_write_locks
 from .. import data
 from ..models import CompetitorPrice, PriceFormat, Product
 from .competitor_source_config import canonical_provisor_source_key
+from .provisor_identity import REFERENCE_FILIAL_IDS, identifying_goods_id, reference_sku_matches
 from .sku import normalize_external_sku, normalize_sku, normalize_sku_variants
 
 
@@ -249,6 +250,8 @@ def persist_provisor_prices(
     account_id: object = "",
     as_of: date | None = None,
 ) -> PersistStats:
+    from .competitor_matching import provisor_offer_has_compatible_identity
+
     pf = _ensure_price_format(db, price_format_code)
     acquire_transaction_write_locks(db, price_format_ids=[int(pf.id)], retry_timeout_seconds=5.0)
     today = as_of or date.today()
@@ -293,11 +296,15 @@ def persist_provisor_prices(
 
     uniq_skus = list(dict.fromkeys(incoming_skus))
 
-    code_to_id: dict[str, int] = {}
-    product_rows = db.execute(select(Product.code, Product.id)).all()
-    for code, pid in product_rows:
+    code_candidates: dict[str, set[int]] = {}
+    goods_owners: dict[int, set[int]] = {}
+    product_rows = db.execute(select(Product.id, Product.code, Product.name, Product.provisor_goods_id)).all()
+    products = {row.id: row for row in product_rows}
+    for pid, code, _, goods_id in product_rows:
         for variant in normalize_sku_variants(code):
-            code_to_id[variant] = int(pid)
+            code_candidates.setdefault(variant, set()).add(pid)
+        if identifying_goods_id(goods_id):
+            goods_owners.setdefault(goods_id, set()).add(pid)
 
     inserted = 0
     matched = 0
@@ -305,19 +312,32 @@ def persist_provisor_prices(
 
     for x in items:
         raw_sku = normalize_external_sku(x.get("distributorGoodsId"))
-        sku = next((v for v in normalize_sku_variants(raw_sku) if v in code_to_id), None) or raw_sku
+        sku = next((v for v in normalize_sku_variants(raw_sku) if v in code_candidates), None) or raw_sku
         if not sku:
             continue
 
-        pid: int | None = None
-        direct_pid = code_to_id.get(sku)
-        if direct_pid is not None:
-            pid = int(direct_pid)
-            matched_skus.add(sku)
-
-        if pid is None:
+        candidates = set().union(*(code_candidates.get(variant, set()) for variant in normalize_sku_variants(raw_sku)))
+        if len(candidates) != 1:
+            continue
+        pid = next(iter(candidates))
+        product = products[pid]
+        goods = x.get("goods") if isinstance(x.get("goods"), dict) else {}
+        offer_name = str(goods.get("fullName") or x.get("name") or "")
+        supplier_name = str(x.get("distributorGoodsName") or "")
+        goods_id = identifying_goods_id(x.get("goodsId"), offer_name)
+        if goods_id is None:
+            continue
+        owners = goods_owners.get(goods_id, set())
+        reference = (
+            filial_id in REFERENCE_FILIAL_IDS and reference_sku_matches(product.code, raw_sku)
+            and product.provisor_goods_id in (None, goods_id)
+        )
+        if owners != {pid} and (owners or not reference):
+            continue
+        if not provisor_offer_has_compatible_identity(product.name, offer_name, supplier_name):
             continue
 
+        matched_skus.add(raw_sku)
         matched += 1
 
         # Provisor часто возвращает goodsPriceWithUserDiscount=0.0,

@@ -35,6 +35,10 @@ from .competitor_assignments import get_assigned_competitor_price_lists, repair_
 from .competitor_coefficients import effective_price_coefficient
 from .competitor_source_config import MULTI_PRICE_PERCENTILE_MODE, default_percentile_mode_for_source, effective_percentile_mode
 from .manufacturers import normalize_manufacturer
+from .provisor_identity import (
+    REFERENCE_FILIAL_IDS, assign_primary_goods_ids, identifying_goods_id, normalize_reference_sku,
+    provisor_materialization_product_expr, reference_sku_matches,
+)
 from .sku import normalize_external_sku, normalize_sku, normalize_sku_variants
 from .pricing_workflow.locks import (
     PricingWorkflowLockLease,
@@ -53,7 +57,7 @@ from .matching_cache.materialization import (
 
 logger = logging.getLogger(__name__)
 PROVISOR_REFERENCE_FILIAL_ID = 128
-PROVISOR_REFERENCE_FILIAL_IDS = (128, 133)
+PROVISOR_REFERENCE_FILIAL_IDS = REFERENCE_FILIAL_IDS
 MATCH_DEBUG_VERBOSE = str(os.getenv("MATCH_DEBUG_VERBOSE", "false")).strip().lower() in {"1", "true", "yes", "on"}
 CRITICAL_NAME_TOKENS = frozenset(
     {
@@ -143,8 +147,6 @@ FORM_SYNONYMS = {
     "КАПЛИ": "КАПЛИ",
     "СПРЕЙ": "СПРЕЙ",
     "НАЗ": "СПРЕЙ",
-    "НАЗАЛЬНЫЙ": "СПРЕЙ",
-    "НАЗАЛЬНЫЕ": "СПРЕЙ",
     "ПОР": "ПОР",
     "ПОРОШОК": "ПОР",
     "ГРАН": "ГРАН",
@@ -207,7 +209,6 @@ FORM_SYNONYMS.update(
         "RECTAL": "СУПП",
 
         "SPRAY": "СПРЕЙ",
-        "NASAL": "СПРЕЙ",
         "КАПС": "КАПС",
         "КАПСУЛА": "КАПС",
         "КАПСУЛЫ": "КАПС",
@@ -354,7 +355,7 @@ def normalize_expiry(value: object) -> str:
 
 
 def provisor_match_key(goods_id: object, distributor_goods_id: object, expiry_date: object) -> str:
-    goods = normalize_external_sku(goods_id)
+    goods = identifying_goods_id(goods_id)
     distributor = normalize_external_sku(distributor_goods_id)
     exp = normalize_expiry(expiry_date) or "no_exp"
     return f"{goods}_{distributor}_{exp}" if goods and distributor else ""
@@ -381,14 +382,12 @@ def _provisor_key(kind: str, value: object) -> str:
 
 
 def _provisor_reference_sku_keys(value: object) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for key in _product_sku_keys(value):
-        out.append(("reference_sku", _provisor_key("reference_sku", key)))
-    return out
+    key = normalize_reference_sku(value)
+    return [("reference_sku", _provisor_key("reference_sku", key))] if key else []
 
 
 def _provisor_product_goods_keys(goods_id: object) -> list[tuple[str, str]]:
-    goods = normalize_external_sku(goods_id)
+    goods = identifying_goods_id(goods_id)
     return [("goods_id", _provisor_key("goods_id", goods))] if goods else []
 
 
@@ -400,14 +399,12 @@ def _provisor_supplier_index_keys(
     filial_id: object,
 ) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    goods = normalize_external_sku(goods_id)
+    goods = identifying_goods_id(goods_id)
     distributor = normalize_external_sku(distributor_goods_id)
     if goods:
         out.append(("goods_id", _provisor_key("goods_id", goods)))
     if _to_int(filial_id) in PROVISOR_REFERENCE_FILIAL_IDS:
-        for raw_kind, raw_key in provisor_item_variants(goods_id, distributor_goods_id, expiry_date):
-            if raw_kind in {"distributor_goods_id", "distributor_goods_id_normalized"} and raw_key:
-                out.append(("reference_sku", _provisor_key("reference_sku", raw_key)))
+        out.extend(_provisor_reference_sku_keys(distributor_goods_id))
     if goods and distributor:
         out.append(("goods_distributor_composite", _provisor_key("goods_distributor_composite", f"{goods}_{distributor}")))
     if goods and expiry_date:
@@ -423,16 +420,11 @@ def _provisor_product_code_keys(
     filial_id: object,
 ) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    goods = normalize_external_sku(goods_id)
+    goods = identifying_goods_id(goods_id)
     if goods:
         out.append(("goods_id", _provisor_key("goods_id", goods)))
     if _to_int(filial_id) in PROVISOR_REFERENCE_FILIAL_IDS:
-        distributor = normalize_external_sku(distributor_goods_id)
-        add_seen: set[str] = set()
-        for raw_kind, raw_key in provisor_item_variants(goods_id, distributor, expiry_date):
-            if raw_kind in {"distributor_goods_id", "distributor_goods_id_normalized"} and raw_key and raw_key not in add_seen:
-                out.append(("reference_sku", raw_key))
-                add_seen.add(raw_key)
+        out.extend(_provisor_reference_sku_keys(distributor_goods_id))
     return out
 
 
@@ -444,7 +436,7 @@ def provisor_item_variants(goods_id: object, distributor_goods_id: object, expir
             variants.append((kind, value))
 
     distributor = normalize_external_sku(distributor_goods_id)
-    goods = normalize_external_sku(goods_id)
+    goods = identifying_goods_id(goods_id)
     add("distributor_goods_id", distributor)
     for variant in normalize_sku_variants(distributor_goods_id):
         add("distributor_goods_id_normalized", variant)
@@ -740,6 +732,7 @@ def parse_drug_structure(value: object) -> DrugStructure:
             concentration = _unitless_decimal_to_mg(_num(conc_m.group(1)))
 
     dosage_m = re.search(r"\b(\d+(?:[\.,]\d+)?)\s*МГ\b", raw)
+    microgram_m = re.search(r"\b(\d+(?:[\.,]\d+)?)\s*(?:МКГ|MCG|[Μµ]G)\b", raw)
     gram_m = re.search(r"\b(\d+(?:[\.,]\d+)?)\s*Г\b", raw)
     decimal_m = re.search(r"(?<!N)\b0[\.,]\d+\b(?!\s*(?:%|/|МЛ|Г))", raw)
     words = normalized.split()
@@ -749,6 +742,9 @@ def parse_drug_structure(value: object) -> DrugStructure:
     if dosage_m:
         raw_dosage = _num(dosage_m.group(1))
         dosage = _normalize_dosage_mg(raw_dosage)
+    elif microgram_m:
+        raw_dosage = _num(microgram_m.group(1)) / 1000
+        dosage = raw_dosage
     elif gram_m and not gram_is_weight:
         raw_dosage = _num(gram_m.group(1))
         dosage = raw_dosage * 1000
@@ -770,7 +766,11 @@ def parse_drug_structure(value: object) -> DrugStructure:
         iu_dosage = _num(iu_m.group(1))
 
     forms_seen: list[str] = []
-    critical_tokens = tuple(sorted(set(words) & CRITICAL_NAME_TOKENS)) or None
+    critical_values = set(words) & CRITICAL_NAME_TOKENS
+    variant = re.search(r"\b(?:ХИЛО|HYLO)[\s-]+(ГЕЛЬ|ДУАЛ|GEL|DUAL)\b", raw)
+    if variant:
+        critical_values.add("HYLO-GEL" if variant.group(1) in {"ГЕЛЬ", "GEL"} else "HYLO-DUAL")
+    critical_tokens = tuple(sorted(critical_values)) or None
     for idx, word in enumerate(words):
         clean = word.strip("-")
         if clean in FORM_SYNONYMS:
@@ -912,8 +912,23 @@ def _structure_mismatch(left: DrugStructure, right: DrugStructure) -> tuple[str,
 
 
 def _strict_structure_decision(product_struct: DrugStructure, candidate_struct: DrugStructure) -> tuple[str, str | None]:
+    concentration_side, dose_side = product_struct, candidate_struct
+    if candidate_struct.concentration is not None and product_struct.dosage_volume is not None:
+        concentration_side, dose_side = candidate_struct, product_struct
+    equivalent_liquid_dose = (
+        concentration_side.concentration is not None
+        and concentration_side.dosage_volume is None
+        and concentration_side.volume is not None
+        and dose_side.concentration is None
+        and dose_side.dosage is not None
+        and dose_side.dosage_volume is not None
+        and abs(concentration_side.volume - dose_side.dosage_volume) < 0.001
+        and abs(concentration_side.concentration * concentration_side.volume - dose_side.dosage) < 0.001
+    )
     first_missing_reason: str | None = None
     for field in STRUCTURED_FIELDS:
+        if equivalent_liquid_dose and field in {"dosage", "dosage_volume", "concentration"}:
+            continue
         product_value = getattr(product_struct, field)
         candidate_value = getattr(candidate_struct, field)
         conflict_reason, missing_reason = STRICT_STRUCTURE_REASONS.get(field, (f"{field}_conflict", f"missing_candidate_{field}"))
@@ -939,6 +954,44 @@ def _strict_structure_decision(product_struct: DrugStructure, candidate_struct: 
     if first_missing_reason:
         return "suspicious", first_missing_reason
     return "ok", None
+
+
+@lru_cache(maxsize=8192)
+def _provisor_publication_structure(label: str) -> DrugStructure:
+    return parse_drug_structure(label)
+
+
+def provisor_offer_has_compatible_identity(product_name: str, *offer_names: str | None) -> bool:
+    """Veto explicit conflicts after a caller resolves a catalog candidate."""
+    if not product_name or not any(char.isalpha() for char in product_name):
+        return False
+    descriptions = {name.strip() for name in offer_names if name and any(char.isalpha() for char in name)}
+    if not descriptions:
+        return False
+    descriptions.discard(product_name.strip())
+    if not descriptions:
+        return True
+    product = _provisor_publication_structure(product_name)
+    return all(
+        _strict_structure_decision(product, _provisor_publication_structure(name))[0] != "reject"
+        for name in descriptions
+    )
+
+
+def validated_provisor_materialization_items(db: Session, items):
+    item = CompetitorPriceListItem
+    rows = db.execute(
+        items.add_columns(Product.name)
+        .join(Product, Product.id == item.product_id)
+        .where(provisor_materialization_product_expr(item) == item.product_id)
+        .execution_options(yield_per=2048)
+    )
+    with rows:
+        for offer, name in rows:
+            if provisor_offer_has_compatible_identity(
+                name, offer.name, offer.raw_name, offer.distributor_goods_name,
+            ):
+                yield offer
 
 
 def _structure_reason_field(reason: str | None) -> str | None:
@@ -1763,10 +1816,17 @@ def _product_indexes(db: Session) -> ProductIndexes:
     sku_to_candidate: dict[str, ProductCandidate] = {}
     id_to_candidate: dict[int, ProductCandidate] = {}
     product_goods_counts: dict[int, int] = defaultdict(int)
+    reference_owners: dict[str, list[int]] = defaultdict(list)
     for product, _extra in rows:
         goods_id = _to_int(getattr(product, "provisor_goods_id", None))
-        if goods_id:
+        if identifying_goods_id(goods_id):
             product_goods_counts[goods_id] += 1
+        reference_code = normalize_reference_sku(product.code)
+        if reference_code:
+            reference_owners[reference_code].append(int(product.id))
+    for reference_code, owners in reference_owners.items():
+        if len(owners) == 1:
+            code_to_id[_provisor_key("reference_sku", reference_code)] = owners[0]
     for product, extra in rows:
         raw_code = normalize_external_sku(product.code)
         if raw_code:
@@ -1817,15 +1877,8 @@ def _product_indexes(db: Session) -> ProductIndexes:
 
 
 def _reference_sku_lookup_keys(value: object) -> list[str]:
-    keys: list[str] = []
-    for key in [
-        normalize_external_sku(value),
-        normalize_sku(value),
-        *normalize_sku_variants(value),
-    ]:
-        if key and key not in keys:
-            keys.append(key)
-    return keys
+    key = normalize_reference_sku(value)
+    return [key] if key else []
 
 
 def _add_reference_lookup(lookup: dict[str, set[int]], key: object, product_id: object) -> None:
@@ -1845,24 +1898,19 @@ def _sync_provisor_reference_mapping_from_items(
     started_at = time.perf_counter()
     stmt = (
         select(
-            CompetitorPriceList.account_id,
+            CompetitorPriceList.id,
             CompetitorPriceListItem.filial_id,
             CompetitorPriceListItem.distributor_goods_id,
             CompetitorPriceListItem.provisor_goods_id,
+            CompetitorPriceListItem.name,
         )
         .join(CompetitorPriceList, CompetitorPriceList.id == CompetitorPriceListItem.price_list_id)
         .where(CompetitorPriceList.source_type == "provisor")
         .where(CompetitorPriceListItem.filial_id.in_(PROVISOR_REFERENCE_FILIAL_IDS))
         .where(CompetitorPriceListItem.provisor_goods_id.is_not(None))
     )
-    if price_list_ids is not None:
-        if not price_list_ids:
-            rows = []
-        else:
-            stmt = stmt.where(CompetitorPriceListItem.price_list_id.in_(price_list_ids))
-            rows = db.execute(stmt).all()
-    else:
-        rows = db.execute(stmt).all()
+    scoped_ids = set(price_list_ids) if price_list_ids is not None else None
+    rows = [] if scoped_ids == set() else db.execute(stmt).all()
     products = db.execute(select(Product)).scalars().all()
     products_total = len(products)
     products_with_goods_id_before = sum(1 for product in products if _to_int(product.provisor_goods_id))
@@ -1928,14 +1976,16 @@ def _sync_provisor_reference_mapping_from_items(
     )
 
     reference_maps: dict[int, dict[str, set[int]]] = {filial_id: defaultdict(set) for filial_id in PROVISOR_REFERENCE_FILIAL_IDS}
+    reference_names: dict[str, set[str]] = defaultdict(set)
     skipped_no_sku = 0
     skipped_no_goods_id = 0
-    for row_account_id, filial_id_raw, distributor_goods_id, goods_id in rows:
+    scoped_skus: set[str] = set()
+    for source_id, filial_id_raw, distributor_goods_id, goods_id, name in rows:
         filial_id = _to_int(filial_id_raw)
         if filial_id not in PROVISOR_REFERENCE_FILIAL_IDS:
             continue
-        sku = normalize_external_sku(distributor_goods_id)
-        goods = _to_int(goods_id)
+        sku = normalize_reference_sku(distributor_goods_id)
+        goods = identifying_goods_id(goods_id, name)
         if not sku:
             skipped_no_sku += 1
             continue
@@ -1943,6 +1993,10 @@ def _sync_provisor_reference_mapping_from_items(
             skipped_no_goods_id += 1
             continue
         reference_maps[filial_id][sku].add(goods)
+        if name:
+            reference_names[sku].add(name)
+        if scoped_ids is None or source_id in scoped_ids:
+            scoped_skus.add(sku)
 
     stats = empty_stats()
     stats["skipped_no_sku"] = skipped_no_sku
@@ -1965,8 +2019,13 @@ def _sync_provisor_reference_mapping_from_items(
     conflict_examples: list[dict[str, object]] = []
     existing_conflict_examples: list[dict[str, object]] = []
 
+    proposals: dict[int, int] = {}
+    proposal_sources: dict[int, tuple[bool, bool]] = {}
+    reference_code_counts: dict[str, int] = defaultdict(int)
     for product in products:
-        code = normalize_external_sku(product.code)
+        reference_code_counts[normalize_reference_sku(product.code)] += 1
+    for product in products:
+        code = normalize_reference_sku(product.code)
         if not code:
             skipped_no_sku += 1
             stats["skipped_no_sku"] = skipped_no_sku
@@ -1974,10 +2033,10 @@ def _sync_provisor_reference_mapping_from_items(
         goods_128 = reference_maps[128].get(code, set())
         goods_133 = reference_maps[133].get(code, set())
         candidates = goods_128 | goods_133
-        if not candidates:
+        if code not in scoped_skus or not candidates:
             skipped_product_not_found += 1
             continue
-        if len(candidates) != 1:
+        if len(candidates) != 1 or reference_code_counts[code] != 1:
             conflict_128_133 += 1
             if len(conflict_examples) < 20:
                 conflict_examples.append(
@@ -2007,14 +2066,23 @@ def _sync_provisor_reference_mapping_from_items(
                         }
                     )
             continue
-        product.provisor_goods_id = goods
+        product_structure = parse_drug_structure(product.name)
+        if any(
+            _strict_structure_decision(product_structure, parse_drug_structure(name))[0] == "reject"
+            for name in reference_names[code]
+        ):
+            continue
+        proposals[int(product.id)] = goods
+        proposal_sources[int(product.id)] = (bool(goods_128), bool(goods_133))
+
+    errors = assign_primary_goods_ids(db, proposals)
+    existing_goods_id_conflict += len(errors)
+    for product_id, (has_128, has_133) in proposal_sources.items():
+        if product_id in errors:
+            continue
         updated += 1
-        if goods_128 and goods_133:
-            stats["matched_via_both_same"] = int(stats["matched_via_both_same"]) + 1
-        elif goods_128:
-            stats["matched_via_128"] = int(stats["matched_via_128"]) + 1
-        else:
-            stats["matched_via_133"] = int(stats["matched_via_133"]) + 1
+        field = "matched_via_both_same" if has_128 and has_133 else "matched_via_128" if has_128 else "matched_via_133"
+        stats[field] = int(stats[field]) + 1
 
     products_with_goods_id_after = products_with_goods_id_before + updated
     stats["mapped_products"] = mapped
@@ -2313,7 +2381,7 @@ def _source_goods_matches(
     out: dict[str, SourceGoodsMatch] = {}
 
     for row in rows:
-        goods_id = _to_int(row.goods_id)
+        goods_id = identifying_goods_id(row.goods_id)
         sku = normalize_external_sku(row.distributor_goods_id)
 
         # New global/provisor identity.
@@ -2348,7 +2416,7 @@ def _source_goods_matches_by_goods_id(
     out: dict[int, SourceGoodsMatch] = {}
 
     for row in rows:
-        goods = _to_int(row.goods_id)
+        goods = identifying_goods_id(row.goods_id)
 
         if goods and (
             goods not in out
@@ -2414,7 +2482,10 @@ def _upsert_source_goods_match(
     match_method: str,
 ) -> None:
     sku = normalize_external_sku(distributor_goods_id)
-    normalized_goods_id = _to_int(goods_id)
+    normalized_goods_id = identifying_goods_id(goods_id)
+
+    if source_type == "provisor" and goods_id is not None and normalized_goods_id is None:
+        return
 
     # For Provisor, goods_id is the preferred stable identity.
     # distributor_goods_id may legitimately be "0".
@@ -2445,6 +2516,12 @@ def _upsert_source_goods_match(
             )
 
         row = db.execute(stmt).scalars().first()
+
+    if (
+        source_type == "provisor" and row is not None
+        and (row.match_method == "manual_approved" or str(row.match_method or "").startswith("fuzzy"))
+    ):
+        return
 
     if source_type == "provisor" and sku:
         target = db.execute(
@@ -2631,13 +2708,13 @@ def rematch_price_list_items(
     present_provisor_goods_ids = {
         goods
         for item in items
-        for goods in [_to_int(item.provisor_goods_id or _raw_payload(item).get("goodsId"))]
+        for goods in [identifying_goods_id(item.provisor_goods_id or _raw_payload(item).get("goodsId"), item.name)]
         if goods
     }
     product_primary_goods_ids = {
-        int(candidate.id): _to_int(candidate.provisor_goods_id)
+        int(candidate.id): goods_id
         for candidate in candidates
-        if _to_int(candidate.provisor_goods_id)
+        if (goods_id := identifying_goods_id(candidate.provisor_goods_id)) is not None
     }
     loaded_at = time.perf_counter()
 
@@ -2683,7 +2760,23 @@ def rematch_price_list_items(
         if candidate_result.get("broadFallback"):
             stats["candidatePoolBroadFallbacks"] += 1
 
+    manual_item_ids: set[int] = set()
+    if price_list.source_type == "provisor":
+        prior_rejections = {int(item.id) for item in items if item.match_type == "manual_rejected"}
+        manual_result = apply_manual_mappings_to_items(db=db, price_list=price_list, items=items)
+        manual_item_ids = set(manual_result["itemIds"])
+        for item in items:
+            if int(item.id) in prior_rejections and int(item.id) not in manual_item_ids:
+                item.product_id = None
+                item.match_type = "manual_rejected"
+                item.matched_sku = ""
+                item.match_score = None
+                item.match_key = ""
+                manual_item_ids.add(int(item.id))
+
     for item in items:
+        if int(item.id) in manual_item_ids:
+            continue
         raw = _raw_payload(item)
         raw_inner = raw.get("raw") if isinstance(raw.get("raw"), dict) else raw
         source = price_list.source_type
@@ -2705,12 +2798,22 @@ def rematch_price_list_items(
         if source == "provisor":
             raw_sku = normalize_external_sku(item.distributor_goods_id)
             goods_id = item.provisor_goods_id or raw_inner.get("goodsId")
-            goods_id_int = _to_int(goods_id)
+            goods_id_int = identifying_goods_id(goods_id, item.name)
             item.expiry_date = normalize_expiry(item.expiry_date or raw_inner.get("shelfLife"))
             item.match_key = provisor_match_key(goods_id, raw_sku, item.expiry_date)
-            goods_match = source_matches_by_goods_id.get(goods_id_int) if goods_id_int else None
-            if goods_match is not None and int(goods_match.product_id) in product_ids:
+            goods_match = source_matches_by_goods_id.get(goods_id_int) if identifying_goods_id(goods_id_int) else None
+            primary_owner = code_to_id.get(_provisor_key("goods_id", goods_id_int)) if goods_id_int else None
+            if goods_match is not None and (
+                primary_owner == int(goods_match.product_id)
+                or (primary_owner is None and goods_match.match_method == "manual_approved")
+            ):
                 product = indexes.id_to_candidate.get(int(goods_match.product_id))
+                if product is not None and _strict_structure_decision(
+                    product.structure, parse_drug_structure(item.raw_name),
+                )[0] == "reject":
+                    item.match_type = "identity_conflict"
+                    stats["unmatched"] += 1
+                    continue
                 product_code = product.sku if product is not None else str(goods_match.product_id)
                 item.product_id = int(goods_match.product_id)
                 item.match_type = "provisor_goods_id"
@@ -2761,7 +2864,7 @@ def rematch_price_list_items(
                         substitute.source_manufacturer or item.raw_manufacturer or "",
                     )
                     continue
-            deferred_saved_match = source_matches.get(raw_sku)
+            deferred_saved_match = source_matches.get(raw_sku) if goods_id_int or goods_id is None else None
             saved_match = None
             if saved_match is not None and int(saved_match.product_id) in product_ids:
                 item.product_id = int(saved_match.product_id)
@@ -2789,19 +2892,24 @@ def rematch_price_list_items(
             matched_kind = ""
             matched_sku = ""
             for kind, variant in _provisor_product_code_keys(
-                goods_id=goods_id,
-                distributor_goods_id=raw_sku,
+                goods_id=goods_id_int,
+                distributor_goods_id=item.distributor_goods_id,
                 expiry_date=item.expiry_date,
                 filial_id=item.filial_id or raw_inner.get("filialId"),
             ):
-                if variant in code_to_id:
+                candidate_id = code_to_id.get(variant)
+                if kind == "reference_sku" and goods_id_int is not None and candidate_id is not None:
+                    primary_owner = code_to_id.get(_provisor_key("goods_id", goods_id_int))
+                    if primary_owner not in (None, candidate_id) or product_primary_goods_ids.get(candidate_id) not in (None, goods_id_int):
+                        continue
+                if candidate_id is not None:
                     matched_kind = kind
                     matched_sku = variant
                     break
             if matched_sku:
                 exact_product_candidate = indexes.id_to_candidate.get(int(code_to_id[matched_sku]))
                 exact_source_structure = parse_drug_structure(item.raw_name)
-                if exact_product_candidate is not None and matched_kind != "reference_sku":
+                if exact_product_candidate is not None:
                     structure_decision, structure_reason = _strict_structure_decision(exact_source_structure, exact_product_candidate.structure)
                     if structure_decision == "reject":
                         product_value, candidate_value = _structure_values_for_reason(exact_source_structure, exact_product_candidate.structure, structure_reason)
@@ -2817,6 +2925,7 @@ def rematch_price_list_items(
                             candidate_value,
                         )
                         _bump_reason(stats, structure_reason)
+                        item.match_type = "identity_conflict"
                         stats["unmatched"] += 1
                         continue
                     if structure_decision == "suspicious":
@@ -2825,6 +2934,8 @@ def rematch_price_list_items(
                 item.product_id = code_to_id[matched_sku]
                 item.match_type = "reference_filial_128_distributor_goods_id" if matched_kind == "reference_sku" else "provisor_goods_id"
                 item.match_score = 100
+                if matched_kind == "reference_sku" and exact_product_candidate is not None:
+                    matched_sku = normalize_external_sku(exact_product_candidate.sku)
                 item.matched_sku = matched_sku
                 stats["matched"] += 1
                 stats["matchedBySku"] += 1
@@ -3280,7 +3391,7 @@ def _build_supplier_indexes(
 
         if price_list.source_type == "provisor":
             raw_sku = normalize_external_sku(item.distributor_goods_id)
-            goods_id = item.provisor_goods_id or raw_inner.get("goodsId")
+            goods_id = identifying_goods_id(item.provisor_goods_id or raw_inner.get("goodsId"), item.name)
             filial_id = item.filial_id or raw_inner.get("filialId")
             for kind, key in _provisor_supplier_index_keys(
                 goods_id=goods_id,
@@ -4069,6 +4180,7 @@ def rematch_price_list_items_by_product(
         and str(item.matched_sku or "").strip()
         and str(item.match_type or "").startswith("manual_vidman_")
     }
+    prior_rejections = {int(item.id) for item in items if item.match_type == "manual_rejected"}
     supplier_indexes = _build_supplier_indexes(price_list=price_list, items=items)
     supplier_token_index = supplier_indexes.token_index
     supplier_sku_index = supplier_indexes.sku_index
@@ -4077,12 +4189,7 @@ def rematch_price_list_items_by_product(
     is_provisor_reference_price_list = price_list.source_type == "provisor" and any(
         _to_int(item.filial_id) in PROVISOR_REFERENCE_FILIAL_IDS for item in items
     )
-    product_rows_by_id: dict[int, Product] = {}
-    if price_list.source_type == "provisor" and is_provisor_reference_price_list and products:
-        product_rows_by_id = {
-            int(row.id): row
-            for row in db.execute(select(Product).where(Product.id.in_([product.id for product in products]))).scalars().all()
-        }
+    code_to_id = indexes.code_to_id
 
     stats = {
         "incoming": len(items),
@@ -4139,21 +4246,13 @@ def rematch_price_list_items_by_product(
         if price_list.source_type == "provisor"
         else {}
     )
-    source_matches_by_goods_id = (
-        _source_goods_matches_by_goods_id(db=db, price_format_id=price_list.price_format_id, source_type=price_list.source_type)
-        if price_list.source_type == "provisor"
-        else {}
-    )
     substitute_matches_by_product = _approved_provisor_substitutes_by_product(db) if price_list.source_type == "provisor" else {}
     present_provisor_goods_ids = {
         goods
         for item in items
-        for goods in [_to_int(item.provisor_goods_id or (_raw_payload(item).get("goodsId")))]
+        for goods in [identifying_goods_id(item.provisor_goods_id or _raw_payload(item).get("goodsId"), item.name)]
         if goods
     }
-    source_matches_by_product: dict[int, list[SourceGoodsMatch]] = defaultdict(list)
-    for saved in source_matches.values():
-        source_matches_by_product[int(saved.product_id)].append(saved)
     manual_mapping_items = [
         item for item in items if int(item.id) not in authoritative_manual_vidman_matches
     ]
@@ -4163,6 +4262,11 @@ def rematch_price_list_items_by_product(
         items=manual_mapping_items,
     )
     used_item_ids: set[int] = set(manual_mapping_result.get("itemIds") or set())
+    conflicting_exact_item_ids: set[int] = set()
+    for item in items:
+        if int(item.id) in prior_rejections and int(item.id) not in used_item_ids:
+            item.match_type = "manual_rejected"
+            used_item_ids.add(int(item.id))
     manual_mapped_product_ids: set[int] = set(manual_mapping_result.get("productIds") or set())
     stats["matchedByManualMapping"] = int(manual_mapping_result.get("applied") or 0)
     stats["manualRejected"] = int(manual_mapping_result.get("rejected") or 0)
@@ -4191,6 +4295,29 @@ def rematch_price_list_items_by_product(
         )
         stats["matchedBySku"] += restored_count
         stats["authoritativeManualVidmanMappings"] = restored_count
+
+    if price_list.source_type == "provisor":
+        legacy_approvals = _source_goods_matches_by_goods_id(
+            db=db, price_format_id=price_list.price_format_id, source_type="provisor",
+        )
+        for item in items:
+            goods_id = identifying_goods_id(item.provisor_goods_id, item.name)
+            saved = legacy_approvals.get(goods_id) if goods_id is not None else None
+            if int(item.id) in used_item_ids or saved is None or saved.match_method != "manual_approved":
+                continue
+            primary_owner = code_to_id.get(_provisor_key("goods_id", goods_id))
+            if primary_owner not in (None, int(saved.product_id)):
+                continue
+            product = indexes.id_to_candidate.get(int(saved.product_id))
+            if product is None:
+                continue
+            item.product_id = product.id
+            item.matched_sku = product.sku
+            item.match_key = _provisor_key("goods_id", goods_id)
+            item.match_type = "provisor_goods_id"
+            item.match_score = float(saved.similarity_score) if saved.similarity_score is not None else 100
+            used_item_ids.add(int(item.id))
+            manual_mapped_product_ids.add(product.id)
 
     for product in products:
         if int(product.id) in manual_mapped_product_ids:
@@ -4236,14 +4363,16 @@ def rematch_price_list_items_by_product(
 
         if matched_supplier is None and price_list.source_type == "provisor":
             exact_keys: list[tuple[str, str]] = []
-            product_provisor_goods_id = product.provisor_goods_id
+            product_provisor_goods_id = identifying_goods_id(product.provisor_goods_id)
             substitute_rows_for_product = substitute_matches_by_product.get(int(product.id), [])
             substitute_keys_considered = False
             if is_provisor_reference_price_list:
-                exact_keys.extend(_provisor_reference_sku_keys(product.sku))
+                exact_keys.extend(
+                    (kind, key) for kind, key in _provisor_reference_sku_keys(product.sku)
+                    if code_to_id.get(key) == product.id
+                )
             if product_provisor_goods_id:
-                manual_or_saved_goods_match = source_matches_by_goods_id.get(_to_int(product_provisor_goods_id) or 0)
-                if manual_or_saved_goods_match is None or int(manual_or_saved_goods_match.product_id) == int(product.id):
+                if code_to_id.get(_provisor_key("goods_id", product_provisor_goods_id)) == int(product.id):
                     exact_keys.extend(_provisor_product_goods_keys(product_provisor_goods_id))
             elif not is_provisor_reference_price_list:
                 stats["missingProductGoodsId"] += 1
@@ -4258,7 +4387,7 @@ def rematch_price_list_items_by_product(
                 )
             if not primary_goods_present:
                 for substitute in substitute_rows_for_product:
-                    substitute_goods_id = _to_int(substitute.source_goods_id)
+                    substitute_goods_id = identifying_goods_id(substitute.source_goods_id)
                     if substitute_goods_id:
                         exact_keys.append(("substitute_goods_id", _provisor_key("goods_id", substitute_goods_id)))
                         substitute_keys_considered = True
@@ -4278,6 +4407,22 @@ def rematch_price_list_items_by_product(
                 if int(cand.item.id) in used_item_ids:
                     continue
                 if price_list.source_type == "provisor" and key_kind in {"goods_id", "reference_sku", "substitute_goods_id"}:
+                    if key_kind != "substitute_goods_id" and _strict_structure_decision(
+                        product.structure, cand.structure,
+                    )[0] == "reject":
+                        conflicting_exact_item_ids.add(int(cand.item.id))
+                        continue
+                    if key_kind == "reference_sku" and not (
+                        cand.item.filial_id in REFERENCE_FILIAL_IDS
+                        and reference_sku_matches(product.sku, cand.item.distributor_goods_id)
+                    ):
+                        continue
+                    if key_kind == "reference_sku":
+                        reference_goods = identifying_goods_id(cand.item.provisor_goods_id, cand.item.name)
+                        if reference_goods is not None:
+                            primary_owner = code_to_id.get(_provisor_key("goods_id", reference_goods))
+                            if primary_owner not in (None, product.id) or product_provisor_goods_id not in (None, reference_goods):
+                                continue
                     exact_candidates.append(sku_cand)
                     continue
                 structure_decision, structure_reason = _strict_structure_decision(product.structure, cand.structure)
@@ -4439,83 +4584,6 @@ def rematch_price_list_items_by_product(
                 price_list.id,
             )
 
-        if matched_supplier is None and price_list.source_type == "provisor":
-            for saved in source_matches_by_product.get(int(product.id), []):
-                saved_goods_owner = source_matches_by_goods_id.get(_to_int(saved.goods_id) or 0) if saved.goods_id else None
-                if saved_goods_owner is not None and int(saved_goods_owner.product_id) != int(product.id):
-                    continue
-                raw_key = normalize_external_sku(saved.distributor_goods_id)
-                saved_keys = []
-                if saved.goods_id:
-                    saved_keys.append(_provisor_key("goods_id", saved.goods_id))
-                if raw_key and str(saved.match_method or "") == "reference_filial_128_distributor_goods_id":
-                    saved_keys.append(_provisor_key("reference_sku", raw_key))
-                exact_candidates = []
-                for saved_key in saved_keys:
-                    for sku_cand in supplier_sku_index.get(saved_key, []):
-                        if int(sku_cand.candidate.item.id) in used_item_ids:
-                            continue
-                        exact_candidates.append(sku_cand)
-                if exact_candidates:
-                    matched_supplier = exact_candidates[0].candidate
-                    score = float(saved.similarity_score) if saved.similarity_score is not None else 100.0
-                    if saved.goods_id:
-                        match_type = "provisor_goods_id"
-                        matched_key = _provisor_key("goods_id", saved.goods_id)
-                        matched_kind = "goods_id"
-                        _bump_provisor_exact(stats, "goods_id")
-                    else:
-                        match_type = "reference_filial_128_distributor_goods_id"
-                        matched_key = _provisor_key("reference_sku", raw_key)
-                        matched_kind = "reference_sku"
-                        _bump_provisor_exact(stats, "reference_sku")
-                    stats["matchedBySavedSku"] += 1
-                    selected_structure_decision = "skipped_exact_provisor_id"
-                    _selected_structure_reason = ""
-                    selected_manufacturer_decision = "skipped_exact_provisor_id"
-                    selected_mfr_score = 100.0
-                    selected_audit_meta = {
-                        "selected": {
-                            "nameScore": 100,
-                            "baseScore": round(_base_name_similarity(product.base_name_norm or product.name_norm, matched_supplier.base_name_norm or matched_supplier.name_norm), 2),
-                            "manufacturerDecision": selected_manufacturer_decision,
-                            "manufacturerScore": round(selected_mfr_score, 2),
-                            "structureDecision": selected_structure_decision,
-                            "structureReason": _selected_structure_reason,
-                        },
-                        "topCandidates": [],
-                    }
-                    _verbose_debug(
-                        "[MATCH_SELECTED] product_sku=%s candidate_id=%s score=%s name_score=%s manufacturer_score=%s manufacturer_decision=%s structure_decision=%s match_type=%s",
-                        product.sku,
-                        matched_supplier.item.id,
-                        round(score, 2),
-                        100,
-                        round(selected_mfr_score, 2),
-                        selected_manufacturer_decision,
-                        selected_structure_decision,
-                        match_type,
-                    )
-                    if match_type == "provisor_goods_id":
-                        logger.info(
-                            "[PROVISOR_GOODS_ID_MATCH] account_id=%s filial_id=%s goods_id=%s product_id=%s product_code=%s match_type=provisor_goods_id",
-                            price_list.account_id or "",
-                            matched_supplier.item.filial_id or "",
-                            saved.goods_id or matched_supplier.item.provisor_goods_id or "",
-                            product.id,
-                            product.sku,
-                        )
-                    else:
-                        logger.info(
-                            "[PROVISOR_REFERENCE_SKU_MATCH] account_id=%s filial_id=%s distributor_goods_id=%s goods_id=%s product_id=%s match_type=reference_filial_128_distributor_goods_id",
-                            price_list.account_id or "",
-                            matched_supplier.item.filial_id or "",
-                            matched_supplier.item.distributor_goods_id or "",
-                            matched_supplier.item.provisor_goods_id or "",
-                            product.id,
-                        )
-                    break
-
         if matched_supplier is None:
             if price_list.source_type == "provisor":
                 product_goods = product_provisor_goods_id if "product_provisor_goods_id" in locals() else product.provisor_goods_id
@@ -4534,6 +4602,13 @@ def rematch_price_list_items_by_product(
             stats["candidatePoolMax"] = max(int(stats["candidatePoolMax"]), len(pool))
             if pool_before_limit > 20:
                 stats["candidatePoolLimited"] = int(stats.get("candidatePoolLimited") or 0) + 1
+            if price_list.source_type == "provisor":
+                pool = [
+                    candidate for candidate in pool
+                    if (candidate.item.provisor_goods_id is None
+                        or identifying_goods_id(candidate.item.provisor_goods_id, candidate.item.name) is not None)
+                    and code_to_id.get(_provisor_key("goods_id", candidate.item.provisor_goods_id)) in (None, product.id)
+                ]
             candidate, candidate_score, reason, meta = _best_supplier_for_product(
                 product=product,
                 pool=pool,
@@ -4556,6 +4631,17 @@ def rematch_price_list_items_by_product(
                 matched_supplier = candidate
                 score = candidate_score
                 match_type = "fuzzy_name_manufacturer"
+                if price_list.source_type == "provisor":
+                    sku = normalize_external_sku(candidate.item.distributor_goods_id)
+                    saved = source_matches.get(sku) if sku else None
+                    if (
+                        saved is not None
+                        and saved.product_id == product.id
+                        and saved.goods_id == candidate.item.provisor_goods_id
+                        and saved.match_method == match_type
+                        and saved.similarity_score is not None
+                    ):
+                        score = float(saved.similarity_score)
                 matched_kind = "fuzzy"
                 stats["fuzzy"] += 1
                 stats["matchedByFuzzy"] += 1
@@ -4661,39 +4747,6 @@ def rematch_price_list_items_by_product(
                     "top_3_candidates": json.dumps(top_candidates[:3], ensure_ascii=False),
                 }
             )
-        if (
-            price_list.source_type == "provisor"
-            and is_provisor_reference_price_list
-            and matched_kind == "reference_sku"
-            and item.provisor_goods_id
-        ):
-            product_row = product_rows_by_id.get(int(product.id))
-            if product_row is not None and _to_int(product_row.provisor_goods_id) != _to_int(item.provisor_goods_id):
-                product_row.provisor_goods_id = _to_int(item.provisor_goods_id)
-                stats["referenceUpdatedProducts"] += 1
-            debug_product_goods_id = (
-                _to_int(getattr(product_row, "provisor_goods_id", None))
-                if product_row is not None
-                else _to_int(product.provisor_goods_id)
-            )
-            stats["referenceMappedProducts"] += 1
-            _verbose_debug(
-                "[MATCH_PROVISOR_DEBUG] product_sku=%s product_provisor_goods_id=%s supplier_goods_id=%s supplier_distributor_goods_id=%s match_type=reference_sku",
-                product.sku,
-                debug_product_goods_id or "",
-                item.provisor_goods_id or "",
-                item.distributor_goods_id or "",
-            )
-        elif price_list.source_type == "provisor" and matched_kind in {"goods_id", "saved", "fuzzy"}:
-            debug_product_goods_id = product_provisor_goods_id if price_list.source_type == "provisor" else product.provisor_goods_id
-            _verbose_debug(
-                "[MATCH_PROVISOR_DEBUG] product_sku=%s product_provisor_goods_id=%s supplier_goods_id=%s supplier_distributor_goods_id=%s match_type=%s",
-                product.sku,
-                debug_product_goods_id or "",
-                item.provisor_goods_id or "",
-                item.distributor_goods_id or "",
-                matched_kind,
-            )
         if price_list.source_type == "provisor" and item.distributor_goods_id and match_type != "provisor_manual_substitute":
             raw = _raw_payload(item)
             raw_inner = raw.get("raw") if isinstance(raw.get("raw"), dict) else raw
@@ -4712,14 +4765,16 @@ def rematch_price_list_items_by_product(
             )
 
     if _keeps_multi_prices_per_sku(price_list):
-        products_by_goods_id = {
-            _to_int(product.provisor_goods_id): product
-            for product in products
-            if _to_int(product.provisor_goods_id)
-        }
         for item in items:
-            goods_id = _to_int(item.provisor_goods_id or (_raw_payload(item).get("goodsId")))
-            product = products_by_goods_id.get(goods_id or 0)
+            if item.product_id is not None and item.match_type == "provisor_goods_id":
+                product = indexes.id_to_candidate.get(int(item.product_id))
+                if product is not None:
+                    item.matched_sku = normalize_sku(product.sku) or product.sku
+            if int(item.id) in used_item_ids or item.product_id is not None:
+                continue
+            goods_id = identifying_goods_id(item.provisor_goods_id, item.name)
+            product_id = code_to_id.get(_provisor_key("goods_id", goods_id)) if goods_id else None
+            product = indexes.id_to_candidate.get(product_id)
             if product is None:
                 continue
             item.product_id = int(product.id)
@@ -4729,6 +4784,9 @@ def rematch_price_list_items_by_product(
             item.match_key = _provisor_key("goods_id", goods_id)
 
     matched_at = time.perf_counter()
+    for item in items:
+        if int(item.id) in conflicting_exact_item_ids and item.product_id is None:
+            item.match_type = "identity_conflict"
     matched_items = [item for item in items if item.product_id is not None and item.matched_sku]
     matched_product_ids = {int(item.product_id) for item in matched_items if item.product_id is not None}
     stats["matched"] = len(matched_items)
@@ -4872,6 +4930,15 @@ def rematch_price_list_items_by_product(
         items=items,
         persist_materialized_fields=persist_materialized_fields,
     )
+    if price_list.source_type == "provisor" and collect_matched_rows and stats["_matchedRows"]:
+        eligible_ids = {
+            item.id for item in validated_provisor_materialization_items(
+                db, select(CompetitorPriceListItem).where(CompetitorPriceListItem.price_list_id == price_list.id),
+            )
+        }
+        stats["_matchedRows"] = [
+            row for row in stats["_matchedRows"] if row["source_item_id"] in eligible_ids
+        ]
     if flush:
         db.flush()
     stats["timingMs"]["persistDecisions"] = round(

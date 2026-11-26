@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import String, cast, delete, func, literal, select, update
+from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -42,6 +42,8 @@ from .competitor_matching import (
     _sync_provisor_reference_mapping_from_items,
     rebuild_competitor_prices_for_selected,
     rematch_price_list_items_by_product,
+    provisor_offer_has_compatible_identity,
+    validated_provisor_materialization_items,
 )
 from .competitor_assignments import (
     get_assigned_competitor_price_lists,
@@ -76,6 +78,11 @@ from .matching_cache.source_noop import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+from .provisor_identity import (
+    assign_primary_goods_id, identifying_goods_expr, identifying_goods_id, identity_in, provisor_product_expr, rejected_expr,
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -478,6 +485,19 @@ def _competitor_item_identity_keys(
     producer_key = _identity_text(producer)
     shelf_key = _identity_text(shelf_life)
     batch_key = _identity_text(batch)
+    if source_key == "provisor":
+        if not identifying_goods_id(provisor_goods_id, name):
+            if provisor_key and name_key:
+                return [("source_row", source_key, provisor_key, goods_key, distributor_key, name_key)]
+            return []
+        keys = []
+        if goods_key and distributor_key:
+            keys.append(("goods_distributor", source_key, goods_key, distributor_key, shelf_key, batch_key))
+        if goods_key and name_key:
+            keys.append(("goods_text", source_key, goods_key, name_key, producer_key, shelf_key, batch_key))
+        if provisor_key:
+            keys.append(("provisor_goods", source_key, provisor_key, goods_key))
+        return keys
     keys: list[tuple[str, ...]] = []
     if goods_key and distributor_key:
         keys.append(("goods_distributor", source_key, goods_key, distributor_key, shelf_key, batch_key))
@@ -648,7 +668,11 @@ def _update_provisor_reference_mapping_from_records(
             conflict += 1
             continue
         if not product_goods_id:
-            product.provisor_goods_id = goods_id
+            try:
+                assign_primary_goods_id(db, product, goods_id)
+            except ValueError:
+                conflict += 1
+                continue
             updated += 1
             if matched_path in updated_by_path:
                 updated_by_path[matched_path] += 1
@@ -718,16 +742,15 @@ def _replace_legacy_price_rows_for_list(*, db: Session, price_list: CompetitorPr
         .where(CompetitorPrice.product_id.is_not(None))
         .where(CompetitorPrice.source_name == src)
     )
+    items = select(CompetitorPriceListItem).where(
+        CompetitorPriceListItem.price_list_id == price_list.id,
+        CompetitorPriceListItem.product_id.is_not(None),
+        CompetitorPriceListItem.matched_sku != "",
+        CompetitorPriceListItem.distributor_price.is_not(None),
+    )
     items = (
-        db.execute(
-            select(CompetitorPriceListItem)
-            .where(CompetitorPriceListItem.price_list_id == price_list.id)
-            .where(CompetitorPriceListItem.product_id.is_not(None))
-            .where(CompetitorPriceListItem.matched_sku != "")
-            .where(CompetitorPriceListItem.distributor_price.is_not(None))
-        )
-        .scalars()
-        .all()
+        validated_provisor_materialization_items(db, items)
+        if price_list.source_type == "provisor" else db.scalars(items).all()
     )
     for item in items:
         if item.product_id is None or item.distributor_price is None:
@@ -743,6 +766,22 @@ def _replace_legacy_price_rows_for_list(*, db: Session, price_list: CompetitorPr
                 source_price=float(item.distributor_price),
             )
         )
+
+
+def _protect_imported_provisor_decisions(db: Session, price_list_id: int) -> None:
+    item = CompetitorPriceListItem
+    rejected = rejected_expr(item)
+    db.execute(
+        update(item)
+        .where(item.price_list_id == price_list_id)
+        .where(or_(and_(rejected, item.match_type != "manual_rejected"),
+                   and_(item.product_id.is_not(None), provisor_product_expr(item).is_(None))))
+        .values(
+            product_id=None, matched_sku="", match_key="", match_score=None,
+            match_type=case((rejected, "manual_rejected"), else_="identity_conflict"),
+        )
+        .execution_options(synchronize_session=False)
+    )
 
 
 def relink_provisor_items_from_product_goods_ids(
@@ -781,7 +820,7 @@ def relink_provisor_items_from_product_goods_ids(
             func.min(Product.id).label("product_id"),
             func.count(Product.id).label("product_count"),
         )
-        .where(Product.provisor_goods_id.is_not(None))
+        .where(identifying_goods_expr(Product.provisor_goods_id))
         .group_by(Product.provisor_goods_id)
         .subquery()
     )
@@ -823,23 +862,62 @@ def relink_provisor_items_from_product_goods_ids(
         or 0
     )
 
-    match_key = literal("provisor:") + cast(CompetitorPriceListItem.provisor_goods_id, String)
-    result = db.execute(
-        update(CompetitorPriceListItem)
-        .where(CompetitorPriceListItem.price_list_id.in_(provisor_price_list_ids))
-        .where(CompetitorPriceListItem.provisor_goods_id.is_not(None))
-        .where(CompetitorPriceListItem.provisor_goods_id == unique_product_goods.c.goods_id)
-        .where(CompetitorPriceListItem.product_id.is_(None))
-        .values(
-            product_id=unique_product_goods.c.product_id,
-            match_key=match_key,
-            match_type="provisor_goods_id",
-            matched_sku=match_key,
-            match_score=100,
-        )
-        .execution_options(synchronize_session=False)
+    item = CompetitorPriceListItem
+    relink_scope = (
+        item.price_list_id.in_(provisor_price_list_ids),
+        item.product_id.is_(None),
+        identifying_goods_expr(item.provisor_goods_id, item.name),
+        ~rejected_expr(item),
+        item.match_type != "identity_conflict",
     )
-    relinked = int(result.rowcount or 0)
+    candidates = db.execute(
+        select(item.id, Product.id, Product.name, item.name, item.raw_name, item.distributor_goods_name)
+        .select_from(item)
+        .join(unique_product_goods, item.provisor_goods_id == unique_product_goods.c.goods_id)
+        .join(Product, Product.id == unique_product_goods.c.product_id)
+        .where(*relink_scope)
+        .execution_options(yield_per=200)
+    )
+    match_key = literal("provisor:") + cast(item.provisor_goods_id, String)
+    other_owner = Product.__table__.alias("other_provisor_goods_owner")
+    relinked = 0
+    with candidates:
+        for batch in candidates.partitions(200):
+            compatible = {}
+            conflicts = []
+            for item_id, product_id, product_name, *offer_names in batch:
+                if provisor_offer_has_compatible_identity(product_name, *offer_names):
+                    compatible[item_id] = product_id
+                else:
+                    conflicts.append(item_id)
+            if conflicts:
+                blocked = db.execute(
+                    update(item)
+                    .where(identity_in(db, item.id, conflicts), item.product_id.is_(None))
+                    .values(match_type="identity_conflict")
+                    .execution_options(synchronize_session=False)
+                )
+                conflict_items += int(blocked.rowcount or 0)
+            if compatible:
+                validated_product = case(compatible, value=item.id)
+                result = db.execute(
+                    update(item)
+                    .where(*relink_scope, identity_in(db, item.id, compatible))
+                    .where(Product.id == validated_product, Product.provisor_goods_id == item.provisor_goods_id)
+                    .where(~select(1).where(
+                        other_owner.c.provisor_goods_id == item.provisor_goods_id,
+                        other_owner.c.id != Product.id,
+                    ).correlate_except(other_owner).exists())
+                    .values(
+                        product_id=Product.id,
+                        match_key=match_key,
+                        match_type="provisor_goods_id",
+                        matched_sku=match_key,
+                        match_score=100,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                relinked += int(result.rowcount or 0)
     if relinked:
         db.flush()
     logger.info(
@@ -870,15 +948,12 @@ def _replace_assigned_competitor_price_rows_for_list(*, db: Session, price_list:
         return []
 
     src = _source_name(price_list)
-    items = (
-        db.execute(
-            select(CompetitorPriceListItem)
+    items = list(
+        validated_provisor_materialization_items(
+            db, select(CompetitorPriceListItem)
             .where(CompetitorPriceListItem.price_list_id == price_list.id)
-            .where(CompetitorPriceListItem.product_id.is_not(None))
-            .where(CompetitorPriceListItem.distributor_price.is_not(None))
+            .where(CompetitorPriceListItem.distributor_price.is_not(None)),
         )
-        .scalars()
-        .all()
     )
     for price_format_id in price_format_ids:
         db.execute(
@@ -1081,6 +1156,8 @@ def upsert_provisor_price_list(
     db.flush()
     if int(filial_id) in PROVISOR_REFERENCE_FILIAL_IDS:
         _sync_provisor_reference_mapping_from_items(db, account_id="")
+    if not run_matching:
+        _protect_imported_provisor_decisions(db, row.id)
     if noop.reusable:
         refresh_price_list_matched_item_counters(
             db=db, item_counts={int(row.id): inserted_items_count}
@@ -1553,6 +1630,8 @@ def upsert_unified_price_list(
         if price_list.source == "provisor" and not run_matching and not noop.reusable
         else {"priceListIds": [], "relinkedItems": 0, "conflictItems": 0, "ambiguousGoodsIds": 0, "ambiguousItems": 0}
     )
+    if price_list.source == "provisor" and not run_matching:
+        _protect_imported_provisor_decisions(db, row.id)
     benchmark["relink_sec"] = round(time.perf_counter() - relink_started_at, 6)
     benchmark["exact_goods_id_relinked_items"] = int(relink_summary.get("relinkedItems") or 0)
     benchmark["exact_goods_id_conflict_items"] = int(relink_summary.get("conflictItems") or 0)

@@ -10,6 +10,8 @@ import httpx
 from ..config import get_settings
 from .provisor import ProvisorAuthError, get_access_token, invalidate_access_token, provisor_http_limits
 
+from .provisor_identity import identifying_goods_id
+
 logger = logging.getLogger(__name__)
 
 GOODS_SEARCH_PATH = "/Goods/GetAllSearchPagingAsync"
@@ -81,7 +83,7 @@ def parse_goods_response(data: Any, *, limit: int) -> list[ProvisorGoodsCandidat
             goods_id = int(raw.get("id"))
         except (TypeError, ValueError):
             continue
-        if goods_id <= 0 or goods_id in seen:
+        if identifying_goods_id(goods_id, raw.get("fullName") or _name(raw.get("name"))) is None or goods_id in seen:
             continue
         seen.add(goods_id)
         result.append(
