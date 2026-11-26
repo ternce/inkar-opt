@@ -312,6 +312,7 @@ def load_global_emit_percentile_rows(
     percentile: int | None = None,
     require_value: bool = True,
     pricing_projection: bool = False,
+    verify_provenance: bool = False,
 ) -> list[CompetitorPricePercentile]:
     stmt = global_emit_percentile_base_stmt(
         db=db,
@@ -320,6 +321,10 @@ def load_global_emit_percentile_rows(
     )
     if stmt is None:
         return []
+    if verify_provenance:
+        from .competitor_percentiles import verified_emit_aggregate_scope
+
+        stmt = stmt.where(verified_emit_aggregate_scope(db, global_emit_percentile_storage_price_format_id()))
     if pricing_projection:
         stmt = stmt.options(
             load_only(

@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
 import json
 import logging
 import os
 import time
 from decimal import Decimal
+from itertools import chain
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text
+from types import SimpleNamespace
+
+from sqlalchemy import and_, case, delete, false, func, literal_column, or_, select, text
 from sqlalchemy.orm import Session
 
 from ..models import (
     CompetitorPriceList,
     CompetitorPriceListItem,
     CompetitorPricePercentile,
+    CompetitorMatchDependencyRevision,
+    EmitAggregateProvenance,
     PriceFormat,
     PriceFormatCompetitorAssignment,
     Product,
@@ -22,6 +28,7 @@ from ..models import (
 )
 from ..timezone import now_kz_naive
 from .competitor_assignments import get_assigned_competitor_price_lists
+from .competitor_matching import provisor_offer_has_compatible_identity
 from .pricing_workflow.locks import acquire_transaction_write_locks
 from .competitor_read_models import (
     refresh_emit_percentile_source_summaries,
@@ -38,6 +45,7 @@ from .emit_percentile_resolver import (
     authorized_emit_target_price_format_ids,
     logical_emit_identities_from_selected_sources,
 )
+from .matching_cache.dependencies import MATCHER_VERSION, NORMALIZATION_VERSION, TRACKED_DEPENDENCIES
 from .competitors.identity import (
     canonical_regular_competitor_identity,
     normalize_regular_competitor_text,
@@ -70,7 +78,14 @@ STATUS_ONE_PRICE = "Calculated from one price"
 STATUS_NO_DATA = "No data"
 DEFAULT_TRACE_SKU = "163571"
 REGULAR_PERCENTILE_ALGORITHM_VERSION = "percentile_inc_v1"
+EMIT_AGGREGATE_POLICY_VERSION = "emit-eligible-offer-v1"
 INACTIVE_REFRESH_STATUSES = {"failed", "error", "stale"}
+
+
+from .provisor_identity import (
+    explicit_provisor_row_approval, identifying_goods_expr, identity_in,
+    provisor_product_expr, rejected_expr,
+)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -302,23 +317,26 @@ def fanout_emit_percentiles_from_price_format(
             "compatibility_rows_created": 0,
         }
 
+    if target_price_format_id == source_price_format_id:
+        raise ValueError("Emit fanout requires distinct formats")
+    acquire_transaction_write_locks(
+        db, price_format_ids=[source_price_format_id, target_price_format_id],
+        source_ids=[int(row["price_list_id"]) for row in selected_sources], retry_timeout_seconds=5.0,
+    )
+    if not _emit_aggregate_is_current(db, source_price_format_id, selected_sources):
+        return _skip_summary(target_price_format_id) | {"provenance": "unverified", "compatibility_rows_created": 0}
+
     dialect = (db.get_bind().dialect.name or "").lower()
-    if dialect == "postgresql":
-        summary = _fanout_emit_percentiles_postgresql(
+    copy = _fanout_emit_percentiles_postgresql if dialect == "postgresql" else _fanout_emit_percentiles_python
+    with db.begin_nested():
+        summary = copy(
             db=db,
             source_price_format_id=source_price_format_id,
             target_price_format_id=target_price_format_id,
             selected_sources=selected_sources,
             started_at=started_at,
         )
-    else:
-        summary = _fanout_emit_percentiles_python(
-            db=db,
-            source_price_format_id=source_price_format_id,
-            target_price_format_id=target_price_format_id,
-            selected_sources=selected_sources,
-            started_at=started_at,
-        )
+        _verify_emit_fanout_copy(db, source_price_format_id, [target_price_format_id], selected_sources)
     refresh_emit_percentile_source_summaries(db=db, price_format_id=target_price_format_id)
     return summary
 
@@ -437,14 +455,14 @@ def recalculate_emit_percentiles_globally(
             "percentile_total_elapsed": round(time.perf_counter() - started_at, 3),
         }
 
+    canonical_price_format_id = global_emit_percentile_storage_price_format_id()
     acquire_transaction_write_locks(
         db,
-        price_format_ids=target_ids,
+        price_format_ids=[*target_ids, canonical_price_format_id],
         source_ids=scoped_ids,
         retry_timeout_seconds=5.0,
     )
 
-    canonical_price_format_id = global_emit_percentile_storage_price_format_id()
     calculation_started = time.perf_counter()
     logger.info(
         "[EMIT_PERCENTILE_GLOBAL_CALC_START] source_price_list_ids=%s canonical_price_format_id=%s",
@@ -573,6 +591,8 @@ def recalculate_emit_percentiles_globally(
             selected_sources=selected_sources,
             started_at=fanout_started,
         )
+        if multi_summary.get("provenance") == "unverified":
+            raise RuntimeError("Emit compatibility publication requires verified provenance")
         persistence_elapsed = float(multi_summary.get("execution_time_seconds") or 0)
         rows_before_by_target = {
             int(target_id): int(rows_before or 0)
@@ -619,6 +639,8 @@ def recalculate_emit_percentiles_globally(
                 source_price_list_ids=scoped_ids,
                 require_assignment=False,
             )
+            if summary.get("provenance") == "unverified":
+                raise RuntimeError("Emit compatibility publication requires verified provenance")
             elapsed = round(time.perf_counter() - target_started, 3)
             persistence_elapsed = round(persistence_elapsed + elapsed, 3)
             summary["percentile_total_elapsed"] = elapsed
@@ -710,6 +732,124 @@ def _source_scope_filter(selected_sources: list[dict[str, Any]]):
         for competitor in sorted({str(source["competitor_name"] or "") for source in selected_sources})
     ]
     return or_(*(regional_filters + kazakhstan_filters))
+
+
+def _emit_hash_row(digest, row) -> None:
+    digest.update(json.dumps(list(row), default=str, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    digest.update(b"\n")
+
+
+def _emit_source_scope(sources) -> str:
+    return json.dumps(sorted(
+        (int(row["price_list_id"]), str(row["source_key"]), str(row["branch_name"]), str(row["competitor_name"]))
+        for row in sources
+    ), separators=(",", ":"))
+
+
+def _emit_policy_fingerprint(db: Session) -> str:
+    revision = CompetitorMatchDependencyRevision
+    recorded = dict(db.execute(select(revision.scope_type, revision.revision).where(
+        revision.scope_key == "global", revision.scope_type.in_(TRACKED_DEPENDENCIES),
+    )).all())
+    digest = hashlib.sha256()
+    _emit_hash_row(digest, (EMIT_AGGREGATE_POLICY_VERSION, MATCHER_VERSION, NORMALIZATION_VERSION,
+                          sorted((name, recorded.get(name, 0)) for name in TRACKED_DEPENDENCIES)))
+    return digest.hexdigest()
+
+
+def _emit_output_fingerprint(db: Session, price_format_id: int, sources) -> str:
+    row = CompetitorPricePercentile
+    keys = (row.product_id, row.source_key, row.branch_name, row.competitor_name, row.percentile_scope, row.percentile)
+    digest = hashlib.sha256()
+    result = db.execute(select(
+        *keys, row.competitor_price_list_id, row.source_type, row.value, row.source_count,
+        row.price_count, row.used_price_count, row.status,
+    ).where(row.price_format_id == price_format_id, _source_scope_filter(sources))
+     .order_by(*keys).execution_options(yield_per=2048))
+    with result:
+        for entry in result:
+            _emit_hash_row(digest, entry)
+    return digest.hexdigest()
+
+
+def _record_emit_aggregate(db: Session, price_format_id: int, sources, policy: str, digest) -> None:
+    if _emit_policy_fingerprint(db) != policy:
+        raise RuntimeError("Emit identity dependencies changed during aggregation")
+    output = _emit_output_fingerprint(db, price_format_id, sources)
+    proof = db.get(EmitAggregateProvenance, price_format_id)
+    if proof is None:
+        proof = EmitAggregateProvenance(price_format_id=price_format_id)
+        db.add(proof)
+    proof.source_scope = _emit_source_scope(sources)
+    proof.policy_fingerprint = policy
+    proof.input_fingerprint = digest.hexdigest()
+    proof.output_fingerprint = output
+    db.flush()
+
+
+def _emit_aggregate_is_current(db: Session, price_format_id: int, sources) -> bool:
+    proof = db.get(EmitAggregateProvenance, price_format_id, populate_existing=True)
+    if (
+        proof is None or proof.source_scope != _emit_source_scope(sources)
+        or proof.policy_fingerprint != _emit_policy_fingerprint(db)
+    ):
+        return False
+    source_ids = [int(row["price_list_id"]) for row in sources]
+    if proof.source_scope != _emit_source_scope(_emit_live_source_scope(db, source_ids)):
+        return False
+    digest = hashlib.sha256()
+    for _ in _emit_eligible_price_batches(db, source_ids, fingerprint=digest):
+        pass
+    return (
+        proof.input_fingerprint == digest.hexdigest()
+        and proof.output_fingerprint == _emit_output_fingerprint(db, price_format_id, sources)
+        and proof.policy_fingerprint == _emit_policy_fingerprint(db)
+    )
+
+
+def _verify_emit_fanout_copy(db: Session, source_format: int, target_formats: list[int], sources) -> None:
+    if not _emit_aggregate_is_current(db, source_format, sources):
+        raise RuntimeError("Emit aggregate provenance changed during fanout")
+    source = db.get(EmitAggregateProvenance, source_format)
+    for target in target_formats:
+        if _emit_output_fingerprint(db, target, sources) != source.output_fingerprint:
+            raise RuntimeError("Emit fanout result differs from the verified aggregate")
+        proof = db.get(EmitAggregateProvenance, target)
+        if proof is None:
+            proof = EmitAggregateProvenance(price_format_id=target)
+            db.add(proof)
+        proof.source_scope = source.source_scope
+        proof.policy_fingerprint = source.policy_fingerprint
+        proof.input_fingerprint = source.input_fingerprint
+        proof.output_fingerprint = source.output_fingerprint
+    db.flush()
+
+
+def _emit_live_source_scope(db: Session, source_ids):
+    lists = db.scalars(select(CompetitorPriceList).where(
+        identity_in(db, CompetitorPriceList.id, source_ids),
+    ).execution_options(populate_existing=True))
+    return [
+        {"price_list_id": row.id, "source_key": _source_key(row), "branch_name": _branch_name(row),
+         "competitor_name": _competitor_name(row)}
+        for row in lists
+        if str(row.last_refresh_status or "").strip().casefold() not in INACTIVE_REFRESH_STATUSES
+    ]
+
+
+def verified_emit_aggregate_scope(db: Session, price_format_id: int):
+    """Limit pricing reads to the exact currently verifiable publication scope."""
+    proof = db.get(EmitAggregateProvenance, price_format_id, populate_existing=True)
+    if proof is None:
+        return false()
+    try:
+        ids = {int(entry[0]) for entry in json.loads(proof.source_scope)}
+    except (IndexError, ValueError, TypeError):
+        return false()
+    if not ids:
+        return false()
+    sources = _emit_live_source_scope(db, ids)
+    return _source_scope_filter(sources) if _emit_aggregate_is_current(db, price_format_id, sources) else false()
 
 
 def _fanout_emit_percentiles_python(
@@ -1016,6 +1156,27 @@ def _fanout_emit_percentiles_postgresql(
 
 
 def _fanout_emit_percentiles_postgresql_multi_target(
+    *, db: Session, source_price_format_id: int, target_price_format_ids: list[int],
+    selected_sources: list[dict[str, Any]], started_at: float,
+) -> dict[str, Any]:
+    if not selected_sources or not target_price_format_ids:
+        return {"provenance": "unverified", "target_price_format_ids": []}
+    acquire_transaction_write_locks(
+        db, price_format_ids=[source_price_format_id, *target_price_format_ids],
+        source_ids=[int(row["price_list_id"]) for row in selected_sources], retry_timeout_seconds=5.0,
+    )
+    if not _emit_aggregate_is_current(db, source_price_format_id, selected_sources):
+        return {"provenance": "unverified", "target_price_format_ids": []}
+    with db.begin_nested():
+        summary = _copy_emit_percentiles_postgresql_multi_target(
+            db=db, source_price_format_id=source_price_format_id, target_price_format_ids=target_price_format_ids,
+            selected_sources=selected_sources, started_at=started_at,
+        )
+        _verify_emit_fanout_copy(db, source_price_format_id, summary["target_price_format_ids"], selected_sources)
+    return summary
+
+
+def _copy_emit_percentiles_postgresql_multi_target(
     *,
     db: Session,
     source_price_format_id: int,
@@ -1518,6 +1679,74 @@ def _fanout_emit_percentiles_postgresql_multi_target(
     }
 
 
+def _emit_eligible_price_batches(db: Session, source_ids: list[int], *, fingerprint=None):
+    item = CompetitorPriceListItem
+    catalog = Product.__table__.alias("emit_sku_product")
+
+    def sku_product(value):
+        return select(catalog.c.id).where(
+            catalog.c.code == func.nullif(func.trim(value), ""),
+        ).correlate_except(catalog).scalar_subquery()
+
+    identifying = identifying_goods_expr(item.provisor_goods_id, item.name)
+    # A missing goods ID is normal for native Emit rows. A supplied but
+    # non-identifying ID must never enter either of the native SKU fallbacks.
+    unknown = or_(
+        and_(item.provisor_goods_id.is_not(None), ~identifying),
+        ~identifying_goods_expr(literal_column("1"), item.name),
+    )
+    candidate = case(
+        (or_(rejected_expr(item), item.match_type == "identity_conflict"), None),
+        (unknown, explicit_provisor_row_approval(item)),
+        (or_(CompetitorPriceList.source_type == "provisor", identifying),
+         provisor_product_expr(item, allow_fallback=True)),
+        else_=func.coalesce(item.product_id, sku_product(item.matched_sku), sku_product(item.distributor_goods_id)),
+    )
+    validate_labels = or_(
+        CompetitorPriceList.source_type.in_(("provisor", "emit")), unknown, identifying,
+    )
+    names = dict(db.execute(select(Product.id, Product.name)).all())
+    rows = db.execute(
+        select(item.id, item.price_list_id, item.distributor_price, item.name, item.raw_name,
+               item.distributor_goods_name, candidate, validate_labels, item.provisor_goods_id,
+               item.filial_id, item.distributor_goods_id, item.provisor_id, item.raw_manufacturer)
+        .join(CompetitorPriceList, CompetitorPriceList.id == item.price_list_id)
+        .where(identity_in(db, item.price_list_id, source_ids), item.distributor_price > 0)
+        .order_by(item.id)
+        .execution_options(yield_per=2048)
+    )
+    with rows:
+        for batch in rows.partitions(2048):
+            eligible = []
+            for row in batch:
+                _, list_id, price, label, raw, distributor, product_id, validate, *_ = row
+                if product_id not in names or (
+                    validate and not provisor_offer_has_compatible_identity(names[product_id], label, raw, distributor)
+                ):
+                    continue
+                if fingerprint is not None:
+                    _emit_hash_row(fingerprint, (*row, names[product_id]))
+                eligible.append((list_id, product_id, price))
+            if eligible:
+                yield eligible
+
+
+def _stage_emit_eligible_prices(db: Session, source_ids: list[int], *, fingerprint) -> None:
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_emit_eligible_prices"))
+    db.execute(text("""
+        CREATE TEMP TABLE tmp_emit_eligible_prices (
+            price_list_id integer NOT NULL, product_id integer NOT NULL, distributor_price numeric NOT NULL
+        ) ON COMMIT DROP
+        """))
+    for batch in _emit_eligible_price_batches(db, source_ids, fingerprint=fingerprint):
+        lists, products, prices = zip(*batch)
+        db.execute(text("""
+            INSERT INTO tmp_emit_eligible_prices
+            SELECT * FROM unnest(CAST(:lists AS integer[]), CAST(:products AS integer[]), CAST(:prices AS numeric[]))
+            """), {"lists": list(lists), "products": list(products), "prices": list(prices)})
+    db.execute(text("ANALYZE tmp_emit_eligible_prices"))
+
+
 def _recalculate_competitor_percentiles_postgresql(
     *,
     db: Session,
@@ -1535,6 +1764,8 @@ def _recalculate_competitor_percentiles_postgresql(
     if not selected_sources:
         return _skip_summary(price_format_id)
 
+    proof_policy = _emit_policy_fingerprint(db)
+    proof_inputs = hashlib.sha256()
     db.execute(text("DROP TABLE IF EXISTS tmp_emit_percentile_sources"))
     db.execute(
         text(
@@ -1715,61 +1946,17 @@ def _recalculate_competitor_percentiles_postgresql(
         "updated_at": now_kz_naive(),
     }
 
+    _stage_emit_eligible_prices(
+        db, [int(source["price_list_id"]) for source in selected_sources], fingerprint=proof_inputs,
+    )
     regional_result = db.execute(
         text(
             f"""
             WITH matched_prices AS (
-                SELECT
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) AS product_id,
-                    s.branch_name,
-                    s.competitor_name,
-                    s.source_key,
-                    min(s.price_list_id) AS competitor_price_list_id,
-                    min(s.source_type) AS source_type,
-                    i.distributor_price::numeric AS distributor_price
+                SELECT i.product_id, s.branch_name, s.competitor_name, s.source_key,
+                    s.price_list_id AS competitor_price_list_id, s.source_type, i.distributor_price
                 FROM tmp_emit_percentile_sources s
-                JOIN competitor_price_list_items i
-                  ON i.price_list_id = s.price_list_id
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND i.provisor_goods_id IS NOT NULL
-                      AND p.provisor_goods_id = i.provisor_goods_id
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_goods ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND nullif(i.matched_sku, '') IS NOT NULL
-                      AND p.code = nullif(i.matched_sku, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_sku ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND p_sku.id IS NULL
-                      AND nullif(i.distributor_goods_id, '') IS NOT NULL
-                      AND p.code = nullif(i.distributor_goods_id, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_distributor ON TRUE
-                WHERE i.distributor_price IS NOT NULL
-                  AND i.distributor_price > 0
-                  AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                GROUP BY
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id),
-                    s.branch_name,
-                    s.competitor_name,
-                    s.source_key,
-                    i.id,
-                    i.distributor_price
+                JOIN tmp_emit_eligible_prices i ON i.price_list_id = s.price_list_id
             ),
             calculated_arrays AS (
                 SELECT
@@ -1901,6 +2088,8 @@ def _recalculate_competitor_percentiles_postgresql(
                     SELECT 1
                     FROM tmp_emit_percentile_sources s
                     WHERE {publication_table}.competitor_name = s.competitor_name
+                      AND {publication_table}.source_key = s.source_key
+                      AND {publication_table}.branch_name = s.branch_name
                   )
             ),
             calculated AS (
@@ -2029,53 +2218,11 @@ def _recalculate_competitor_percentiles_postgresql(
     stats = db.execute(
         text(
             """
-            WITH matched_prices AS (
-                SELECT
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) AS product_id,
-                    s.source_key,
-                    i.distributor_price
-                FROM tmp_emit_percentile_sources s
-                JOIN competitor_price_list_items i
-                  ON i.price_list_id = s.price_list_id
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND i.provisor_goods_id IS NOT NULL
-                      AND p.provisor_goods_id = i.provisor_goods_id
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_goods ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND nullif(i.matched_sku, '') IS NOT NULL
-                      AND p.code = nullif(i.matched_sku, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_sku ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND p_sku.id IS NULL
-                      AND nullif(i.distributor_goods_id, '') IS NOT NULL
-                      AND p.code = nullif(i.distributor_goods_id, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_distributor ON TRUE
-                WHERE i.distributor_price IS NOT NULL
-                  AND i.distributor_price > 0
-                  AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-            )
             SELECT
                 (SELECT count(*) FROM products) AS products_processed,
                 count(DISTINCT product_id) AS products_with_competitors,
                 count(*) AS raw_price_rows
-            FROM matched_prices
+            FROM tmp_emit_eligible_prices
             """
         )
     ).mappings().one()
@@ -2084,45 +2231,9 @@ def _recalculate_competitor_percentiles_postgresql(
         text(
             """
             WITH matched_prices AS (
-                SELECT
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) AS product_id,
-                    s.source_key
+                SELECT i.product_id, s.source_key
                 FROM tmp_emit_percentile_sources s
-                JOIN competitor_price_list_items i
-                  ON i.price_list_id = s.price_list_id
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND i.provisor_goods_id IS NOT NULL
-                      AND p.provisor_goods_id = i.provisor_goods_id
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_goods ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND nullif(i.matched_sku, '') IS NOT NULL
-                      AND p.code = nullif(i.matched_sku, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_sku ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT p.id
-                    FROM products p
-                    WHERE i.product_id IS NULL
-                      AND p_goods.id IS NULL
-                      AND p_sku.id IS NULL
-                      AND nullif(i.distributor_goods_id, '') IS NOT NULL
-                      AND p.code = nullif(i.distributor_goods_id, '')
-                    ORDER BY p.id
-                    LIMIT 1
-                ) p_distributor ON TRUE
-                WHERE i.distributor_price IS NOT NULL
-                  AND i.distributor_price > 0
-                  AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
+                JOIN tmp_emit_eligible_prices i ON i.price_list_id = s.price_list_id
             ),
             grouped AS (
                 SELECT
@@ -2223,6 +2334,7 @@ def _recalculate_competitor_percentiles_postgresql(
         summary["engine"],
         summary["execution_time_seconds"],
     )
+    _record_emit_aggregate(db, price_format_id, selected_sources, proof_policy, proof_inputs)
     return summary
 
 
@@ -2241,6 +2353,8 @@ def _recalculate_competitor_percentiles_python(
     )
     if not selected_sources:
         return _skip_summary(price_format_id)
+    proof_policy = _emit_policy_fingerprint(db)
+    proof_inputs = hashlib.sha256()
 
     regional_group_filters = [
         (
@@ -2309,37 +2423,13 @@ def _recalculate_competitor_percentiles_python(
     selected_ids = [int(source["price_list_id"]) for source in selected_sources]
     product_rows = db.execute(select(Product.id, Product.code, Product.provisor_goods_id)).all()
     product_ids = [int(product_id) for product_id, _code, _goods_id in product_rows]
-    product_id_by_goods_id: dict[int, int] = {}
-    product_id_by_code: dict[str, int] = {}
-    for product_id, code, goods_id in sorted(product_rows, key=lambda row: int(row[0])):
-        if goods_id is not None:
-            product_id_by_goods_id.setdefault(int(goods_id), int(product_id))
-        product_code = str(code or "").strip()
-        if product_code:
-            product_id_by_code.setdefault(product_code, int(product_id))
     trace_sku = _trace_sku()
     trace_product_ids = {
         int(product_id)
         for product_id, code, goods_id in product_rows
         if str(code or "").strip() == trace_sku or str(goods_id or "").strip() == trace_sku
     }
-    rows = (
-        db.execute(
-            select(CompetitorPriceList, CompetitorPriceListItem)
-            .join(CompetitorPriceListItem, CompetitorPriceListItem.price_list_id == CompetitorPriceList.id)
-            .where(CompetitorPriceList.id.in_(selected_ids))
-            .where(CompetitorPriceListItem.distributor_price.is_not(None))
-            .order_by(
-                CompetitorPriceList.id.asc(),
-                CompetitorPriceListItem.product_id.asc(),
-                CompetitorPriceListItem.provisor_goods_id.asc(),
-                CompetitorPriceListItem.id.asc(),
-            )
-        )
-        .all()
-        if selected_ids
-        else []
-    )
+    sources_by_id = {int(source["price_list_id"]): source for source in selected_sources}
     raw_count_by_source: dict[str, int] = defaultdict(int)
     matched_products_by_source: dict[str, set[int]] = defaultdict(set)
 
@@ -2358,24 +2448,17 @@ def _recalculate_competitor_percentiles_python(
     # Active assignments are the account set. For duplicate rows inside the
     # same account/SKU, Emit percentile sources keep every valid parsed row.
     multi_price_groups: dict[tuple[int, str, str, str, int], list[Decimal]] = defaultdict(list)
-    for price_list, item in rows:
-        product_id = int(item.product_id or 0)
-        if not product_id and item.provisor_goods_id is not None:
-            product_id = int(product_id_by_goods_id.get(int(item.provisor_goods_id)) or 0)
-        if not product_id:
-            matched_sku = str(item.matched_sku or "").strip()
-            distributor_goods_id = str(item.distributor_goods_id or "").strip()
-            product_id = int(product_id_by_code.get(matched_sku) or product_id_by_code.get(distributor_goods_id) or 0)
-        price = _as_decimal(item.distributor_price)
-        if not product_id or price is None:
-            continue
-        branch = _branch_name(price_list)
-        competitor = _competitor_name(price_list)
-        source_key = _source_key(price_list)
+    for list_id, product_id, price in chain.from_iterable(
+        _emit_eligible_price_batches(db, selected_ids, fingerprint=proof_inputs)
+    ):
+        source = sources_by_id[list_id]
+        branch = str(source["branch_name"] or "")
+        competitor = str(source["competitor_name"] or "")
+        source_key = str(source["source_key"] or "")
         raw_count_by_source[source_key] += 1
         matched_products_by_source[source_key].add(product_id)
-        source_groups.add((branch, competitor, source_key, int(price_list.id), _percentile_source_type(price_list)))
-        key = (product_id, branch, competitor, source_key, int(price_list.id))
+        source_groups.add((branch, competitor, source_key, list_id, str(source["source_type"] or "")))
+        key = (product_id, branch, competitor, source_key, list_id)
         multi_price_groups[key].append(price)
 
     grouped: dict[tuple[int, str, str, str], list[Decimal]] = defaultdict(list)
@@ -2535,6 +2618,7 @@ def _recalculate_competitor_percentiles_python(
         summary["rows_skipped"],
         summary["rows_deleted"],
     )
+    _record_emit_aggregate(db, price_format_id, selected_sources, proof_policy, proof_inputs)
     return summary
 
 
@@ -2604,10 +2688,11 @@ def _recalculate_regular_competitor_percentiles_python(
     competitor_identities: set[str],
 ) -> dict[str, Any]:
     started_at = time.perf_counter()
-    product_rows = db.execute(select(Product.id, Product.code, Product.provisor_goods_id)).all()
+    product_rows = db.execute(select(Product.id, Product.code, Product.provisor_goods_id, Product.name)).all()
+    product_names = {product_id: name for product_id, _, _, name in product_rows}
     product_id_by_goods_id: dict[int, int] = {}
     product_id_by_code: dict[str, int] = {}
-    for product_id, code, goods_id in sorted(product_rows, key=lambda row: int(row[0])):
+    for product_id, code, goods_id, _ in sorted(product_rows, key=lambda row: int(row[0])):
         if goods_id is not None:
             product_id_by_goods_id.setdefault(int(goods_id), int(product_id))
         product_code = str(code or "").strip()
@@ -2616,7 +2701,8 @@ def _recalculate_regular_competitor_percentiles_python(
 
     rows = (
         db.execute(
-            select(CompetitorPriceList, CompetitorPriceListItem)
+            select(CompetitorPriceList, CompetitorPriceListItem,
+                   provisor_product_expr(CompetitorPriceListItem, allow_fallback=True))
             .join(CompetitorPriceListItem, CompetitorPriceListItem.price_list_id == CompetitorPriceList.id)
             .where(CompetitorPriceListItem.distributor_price.is_not(None))
             .order_by(CompetitorPriceList.id.asc(), CompetitorPriceListItem.id.asc())
@@ -2628,7 +2714,7 @@ def _recalculate_regular_competitor_percentiles_python(
     display_names: dict[str, str] = {}
     alias_identities_by_canonical: dict[str, set[str]] = defaultdict(set)
     source_rows = 0
-    for price_list, item in rows:
+    for price_list, item, provisor_product_id in rows:
         if not _regular_price_list_is_usable(price_list):
             continue
         identity = regular_competitor_identity(price_list)
@@ -2637,13 +2723,20 @@ def _recalculate_regular_competitor_percentiles_python(
         for old_identity in {_stored_regular_competitor_identity(price_list), _legacy_regular_competitor_identity(price_list)}:
             if old_identity and old_identity != identity:
                 alias_identities_by_canonical[identity].add(old_identity)
-        product_id = int(item.product_id or 0)
-        if not product_id and item.provisor_goods_id is not None:
-            product_id = int(product_id_by_goods_id.get(int(item.provisor_goods_id)) or 0)
-        if not product_id:
-            matched_sku = str(item.matched_sku or "").strip()
-            distributor_goods_id = str(item.distributor_goods_id or "").strip()
-            product_id = int(product_id_by_code.get(matched_sku) or product_id_by_code.get(distributor_goods_id) or 0)
+        if price_list.source_type == "provisor":
+            product_id = provisor_product_id
+            if not product_id or not provisor_offer_has_compatible_identity(
+                product_names.get(product_id, ""), item.name, item.raw_name, item.distributor_goods_name,
+            ):
+                continue
+        else:
+            product_id = int(item.product_id or 0)
+            if not product_id and item.provisor_goods_id is not None:
+                product_id = int(product_id_by_goods_id.get(int(item.provisor_goods_id)) or 0)
+            if not product_id:
+                matched_sku = str(item.matched_sku or "").strip()
+                distributor_goods_id = str(item.distributor_goods_id or "").strip()
+                product_id = int(product_id_by_code.get(matched_sku) or product_id_by_code.get(distributor_goods_id) or 0)
         price = _as_decimal(item.distributor_price)
         if not identity or not product_id or price is None:
             continue
@@ -2652,18 +2745,12 @@ def _recalculate_regular_competitor_percentiles_python(
         grouped[(identity, product_id)].append(price)
         source_counts[(identity, product_id)].add(int(price_list.id))
 
-    if not competitor_identities:
-        competitor_identities = {identity for identity, _product_id in grouped}
-    canonical_rows_deleted = 0
+    delete_canonical = delete(RegularCompetitorPricePercentile)
     if competitor_identities:
-        canonical_rows_deleted = int(
-            db.execute(
-                delete(RegularCompetitorPricePercentile).where(
-                    RegularCompetitorPricePercentile.competitor_identity.in_(sorted(competitor_identities))
-                )
-            ).rowcount
-            or 0
+        delete_canonical = delete_canonical.where(
+            RegularCompetitorPricePercentile.competitor_identity.in_(sorted(competitor_identities))
         )
+    canonical_rows_deleted = int(db.execute(delete_canonical).rowcount or 0)
 
     now = now_kz_naive()
     mappings: list[dict[str, Any]] = []
@@ -2752,6 +2839,39 @@ def _recalculate_regular_competitor_percentiles_python(
     )
     logger.info("[REGULAR_PERCENTILE_REBUILD] completed summary=%s", json.dumps(summary, ensure_ascii=False))
     return summary
+
+
+def _exclude_conflicting_regular_provisor_rows(db: Session) -> None:
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_regular_provisor_conflicts"))
+    db.execute(text(
+        "CREATE TEMP TABLE tmp_regular_provisor_conflicts (item_id integer PRIMARY KEY) ON COMMIT DROP"
+    ))
+    candidates = db.execute(text("""
+        SELECT r.item_id, p.name, r.offer_name, r.raw_name, r.distributor_name
+        FROM tmp_regular_percentile_resolved r
+        JOIN products p ON p.id = r.product_id
+        WHERE r.is_provisor
+        """).execution_options(yield_per=2048))
+    rejected = 0
+    with candidates:
+        for batch in candidates.partitions(2048):
+            ids = [
+                item_id for item_id, product_name, *offer_names in batch
+                if not provisor_offer_has_compatible_identity(product_name, *offer_names)
+            ]
+            if ids:
+                db.execute(text("""
+                    INSERT INTO tmp_regular_provisor_conflicts (item_id)
+                    SELECT unnest(CAST(:ids AS integer[]))
+                    """), {"ids": ids})
+                rejected += len(ids)
+    if rejected:
+        db.execute(text("ANALYZE tmp_regular_provisor_conflicts"))
+        db.execute(text("""
+            UPDATE tmp_regular_percentile_resolved r SET product_id = NULL
+            FROM tmp_regular_provisor_conflicts conflict
+            WHERE conflict.item_id = r.item_id
+            """))
 
 
 def _recalculate_regular_competitor_percentiles_postgresql(
@@ -2866,14 +2986,30 @@ def _recalculate_regular_competitor_percentiles_postgresql(
             ).rowcount
             or 0
         )
-    result = db.execute(
+    item_columns = SimpleNamespace(**{
+        column.key: literal_column(f"i.{column.name}", type_=column.type)
+        for column in CompetitorPriceListItem.__table__.columns
+    })
+    provisor_resolution = provisor_product_expr(item_columns, allow_fallback=True).compile(
+        dialect=db.get_bind().dialect, compile_kwargs={"literal_binds": True},
+    )
+    resolved_product = (
+        f"CASE WHEN cpl.source_type = 'provisor' THEN {provisor_resolution} "
+        "ELSE coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) END"
+    )
+    # Share one eligibility decision between percentile values and source statistics.
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_regular_percentile_resolved"))
+    db.execute(
         text(
             f"""
-            WITH matched_prices AS (
-                SELECT
-                    src.competitor_identity AS competitor_identity,
-                    min(src.competitor_name) AS competitor_name,
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) AS product_id,
+            CREATE TEMP TABLE tmp_regular_percentile_resolved ON COMMIT DROP AS
+                SELECT src.competitor_identity, src.competitor_name,
+                    i.id AS item_id,
+                    cpl.source_type = 'provisor' AS is_provisor,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.name END AS offer_name,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.raw_name END AS raw_name,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.distributor_goods_name END AS distributor_name,
+                    CASE WHEN i.distributor_price > 0 THEN {resolved_product} END AS product_id,
                     i.price_list_id,
                     i.distributor_price::numeric AS distributor_price
                 FROM competitor_price_lists cpl
@@ -2909,12 +3045,14 @@ def _recalculate_regular_competitor_percentiles_postgresql(
                     ORDER BY p.id
                     LIMIT 1
                 ) p_distributor ON TRUE
-                WHERE i.distributor_price IS NOT NULL
-                  AND i.distributor_price > 0
-                  AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                GROUP BY src.competitor_identity, coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id), i.id, i.price_list_id, i.distributor_price
-            ),
-            calculated_arrays AS (
+            """
+        )
+    )
+    _exclude_conflicting_regular_provisor_rows(db)
+    result = db.execute(
+        text(
+            f"""
+            WITH calculated_arrays AS (
                 SELECT
                     competitor_identity,
                     min(competitor_name) AS competitor_name,
@@ -2925,7 +3063,8 @@ def _recalculate_regular_competitor_percentiles_postgresql(
                     max(distributor_price) AS max_price,
                     percentile_cont(ARRAY[0.10, 0.20, 0.30, 0.40, 0.60])
                         WITHIN GROUP (ORDER BY distributor_price) AS percentile_values
-                FROM matched_prices
+                FROM tmp_regular_percentile_resolved
+                WHERE product_id IS NOT NULL
                 GROUP BY competitor_identity, product_id
             )
             INSERT INTO {publication_table} (
@@ -3032,52 +3171,13 @@ def _recalculate_regular_competitor_percentiles_postgresql(
         text(
             """
             SELECT
-                src.competitor_identity,
-                count(DISTINCT src.price_list_id) AS physical_price_lists,
-                count(i.id) AS source_rows,
-                count(i.id) FILTER (
-                    WHERE i.distributor_price IS NOT NULL
-                      AND i.distributor_price > 0
-                      AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                ) AS matched_rows,
-                count(DISTINCT coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id)) FILTER (
-                    WHERE i.distributor_price IS NOT NULL
-                      AND i.distributor_price > 0
-                      AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                ) AS products_grouped
-            FROM tmp_regular_percentile_sources src
-            JOIN competitor_price_list_items i ON i.price_list_id = src.price_list_id
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND i.provisor_goods_id IS NOT NULL
-                  AND p.provisor_goods_id = i.provisor_goods_id
-                ORDER BY p.id
-                LIMIT 1
-            ) p_goods ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND p_goods.id IS NULL
-                  AND nullif(i.matched_sku, '') IS NOT NULL
-                  AND p.code = nullif(i.matched_sku, '')
-                ORDER BY p.id
-                LIMIT 1
-            ) p_sku ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND p_goods.id IS NULL
-                  AND p_sku.id IS NULL
-                  AND nullif(i.distributor_goods_id, '') IS NOT NULL
-                  AND p.code = nullif(i.distributor_goods_id, '')
-                ORDER BY p.id
-                LIMIT 1
-            ) p_distributor ON TRUE
-            GROUP BY src.competitor_identity
+                competitor_identity,
+                count(DISTINCT price_list_id) AS physical_price_lists,
+                count(*) AS source_rows,
+                count(product_id) AS matched_rows,
+                count(DISTINCT product_id) AS products_grouped
+            FROM tmp_regular_percentile_resolved
+            GROUP BY competitor_identity
             """
         )
     ).all()

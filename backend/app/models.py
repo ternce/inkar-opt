@@ -1567,6 +1567,16 @@ class CompetitorPricePercentile(Base):
     )
 
 
+class EmitAggregateProvenance(Base):
+    __tablename__ = "emit_aggregate_provenance"
+
+    price_format_id: Mapped[int] = mapped_column(ForeignKey("price_formats.id", ondelete="CASCADE"), primary_key=True)
+    source_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    policy_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    output_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class CompetitorPricePercentileSourceSummary(Base):
     __tablename__ = "competitor_price_percentile_source_summaries"
 
