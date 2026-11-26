@@ -114,6 +114,7 @@ from .services.pricing import (
     margin_percent_from_price,
     normalize_list_type,
     reference_branch_id_for_price_format,
+    require_emit_pricing_ready,
 )
 from .services.provisor import (
     ProvisorAuthError,
@@ -13063,6 +13064,9 @@ def _run_generate_price_job_thread(job_id: str, price_format_id: int, payload: d
 
 def _run_generate_price_job_sync(db: Session, job: Job, *, price_format_id: int, payload: dict | None = None) -> dict:
     payload = payload or {}
+    pf = db.get(PriceFormat, price_format_id)
+    if pf is not None:
+        require_emit_pricing_ready(db, pf)
     logger.info("[GENERATE] start price_format_id=%s", price_format_id)
     update_job(db, job, status="running", progress=10, message="Загружаем выбранные прайсы", log_level="info")
     products_loaded = int(db.execute(select(func.count(Product.id))).scalar_one() or 0)

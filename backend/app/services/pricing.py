@@ -24,6 +24,7 @@ from ..models import (
     CompetitorPrice,
     CompetitorPriceList,
     CompetitorPricePercentile,
+    EmitAggregateProvenance,
     RegularCompetitorPricePercentile,
     PriceList,
     CalculatedPrice,
@@ -37,7 +38,7 @@ from ..models import (
 from .. import data
 from ..timezone import local_iso
 from .competitor_matching import rebuild_competitor_prices_for_selected
-from .competitor_percentiles import REGIONAL_SCOPE, REGULAR_COMPETITOR_SCOPE
+from .competitor_percentiles import REGIONAL_SCOPE, REGULAR_COMPETITOR_SCOPE, verified_emit_aggregate_scope
 from .competitors.identity import canonical_regular_competitor_identity
 from .competitors.percentiles.sources import (
     PERCENTILE_SOURCE_COMPETITOR,
@@ -50,7 +51,9 @@ from .competitor_assignments import get_assigned_competitor_price_lists
 from .competitor_source_config import emit_display_name_from_source_key
 from .emit_percentile_resolver import (
     assigned_emit_percentile_group_keys,
+    assigned_emit_percentile_groups,
     emit_row_matches_assigned_group,
+    global_emit_percentile_storage_price_format_id,
     has_global_emit_percentile_rows,
     load_global_emit_percentile_rows,
 )
@@ -59,7 +62,6 @@ from .regions import allowed_provisor_source_names_for_city_id, city_id_from_bra
 from .pricing_workflow.locks import (
     PricingWorkflowLockLease,
     PricingWorkflowTransactionLockLease,
-    acquire_transaction_write_locks,
 )
 
 LIST_TYPE_FIXED_PRICE = "fixed_price"
@@ -988,6 +990,98 @@ def _assigned_percentile_configs(*, db: Session, price_format_id: int) -> dict[s
     return {str(row.source_name or ""): row for row in rows if str(row.source_name or "").strip()}
 
 
+def required_emit_inputs(db: Session, pf: PriceFormat) -> list[dict]:
+    groups = assigned_emit_percentile_groups(db=db, target_price_format_id=pf.id)
+    requirements = []
+    for name in sorted(_assigned_percentile_configs(db=db, price_format_id=pf.id)):
+        if name.startswith("percentile:competitor:"):
+            continue
+        key_marker = name.find(":emit:")
+        if key_marker < 0:
+            continue
+        key = "emit:" + name[key_marker + len(":emit:"):].split(":", 1)[0]
+        selected_groups = [group for group in groups if group.source_key == key]
+        requirements.append({"source": name, "sourceKey": key,
+                             "sourceListIds": [group.price_list_id for group in selected_groups],
+                             "sourceBranches": sorted({group.branch_name for group in selected_groups})})
+    if requirements or str(pf.competitor_price_mode or "").casefold() not in {"percentile", "mixed"}:
+        return requirements
+    level = int(pf.percentile_number or 10)
+    if level > 0:
+        for group in groups:
+            requirements.append({
+                "source": _legacy_emit_percentile_source_name(
+                    CompetitorPricePercentile(source_key=group.source_key, competitor_name=group.competitor_name,
+                                              branch_name=group.branch_name, percentile=level)
+                ),
+                "sourceKey": group.source_key, "sourceListIds": [group.price_list_id],
+                "branch": group.branch_name,
+            })
+    return requirements
+
+
+def emit_pricing_readiness(db: Session, pf: PriceFormat, *, requirements=None, price_cache=None) -> dict:
+    requirements = required_emit_inputs(db, pf) if requirements is None else requirements
+    if not requirements:
+        return {"code": "NOT_REQUIRED", "missingSources": []}
+    if price_cache is None:
+        price_cache = load_percentile_price_cache(db, pf.id)
+    available = {entry[1] for levels in price_cache.values() for rows in levels.values() for entry in rows}
+    missing = [dict(item) for item in requirements if not (emit_percentile_source_name_aliases(item["source"]) & available)]
+    if not missing:
+        return {"code": "READY", "missingSources": []}
+
+    formats = {pf.id, global_emit_percentile_storage_price_format_id()}
+    proofs = set(db.scalars(select(EmitAggregateProvenance.price_format_id).where(
+        EmitAggregateProvenance.price_format_id.in_(formats),
+    )))
+    row = CompetitorPricePercentile
+    keys = {item["sourceKey"] for item in missing}
+    historical = db.execute(select(
+        row.price_format_id, row.source_key, row.branch_name, row.competitor_name, row.percentile_scope, row.percentile,
+    ).where(row.price_format_id.in_(formats), row.source_key.in_({*keys, ""}), row.value > 0).distinct()).all()
+    for item in missing:
+        candidates = set()
+        aliases = emit_percentile_source_name_aliases(item["source"])
+        for fmt, key, branch, competitor, scope, level in historical:
+            candidate = CompetitorPricePercentile(source_key=key or item["sourceKey"], branch_name=branch,
+                                                  competitor_name=competitor, percentile_scope=scope, percentile=level)
+            if aliases.intersection({
+                _percentile_source_name_for_row(candidate, pf.id), _legacy_emit_percentile_source_name(candidate),
+            }):
+                candidates.add(fmt)
+        item["code"] = (
+            "BLOCKED_STALE_PROVENANCE" if candidates & proofs else
+            "BLOCKED_MISSING_PROVENANCE" if candidates else "BLOCKED_MISSING_SOURCE"
+        )
+        item.setdefault("branch", pf.branch)
+        item["priceFormatId"] = pf.id
+    return {"code": missing[0]["code"], "missingSources": missing}
+
+
+def require_emit_pricing_ready(db: Session, pf: PriceFormat, **kwargs) -> None:
+    result = emit_pricing_readiness(db, pf, **kwargs)
+    if result["missingSources"]:
+        raise ValueError(f"Emit pricing blocked for format {pf.code} ({pf.id}), branch {pf.branch}: "
+                         + json.dumps(result["missingSources"], ensure_ascii=False))
+
+
+def emit_pricing_lock_scope(db: Session, pf: PriceFormat, requirements, *, include_canonical=False):
+    formats = {pf.id}
+    sources = {source for item in requirements for source in item["sourceListIds"]}
+    sources.update(assigned.price_list.id for assigned in get_assigned_competitor_price_lists(db=db, price_format_id=pf.id))
+    if requirements or include_canonical:
+        formats.add(global_emit_percentile_storage_price_format_id())
+        for scope in db.scalars(select(EmitAggregateProvenance.source_scope).where(
+            EmitAggregateProvenance.price_format_id.in_(formats),
+        )):
+            try:
+                sources.update(int(entry[0]) for entry in json.loads(scope))
+            except (ValueError, IndexError, TypeError):
+                continue
+    return formats, sources
+
+
 def _percentile_source_name_for_row(row: CompetitorPricePercentile, price_format_id: int) -> str:
     source_key = str(getattr(row, "source_key", "") or "")
     branch = str(row.branch_name or "")
@@ -1110,6 +1204,7 @@ def _resolve_percentile_prices_from_rows(
         db.execute(
             select(CompetitorPricePercentile)
             .where(CompetitorPricePercentile.price_format_id == price_format_id)
+            .where(verified_emit_aggregate_scope(db, price_format_id))
             .where(CompetitorPricePercentile.product_id == product_id)
             .where(CompetitorPricePercentile.percentile == percentile_number)
             .where(CompetitorPricePercentile.value.is_not(None))
@@ -1123,6 +1218,7 @@ def _resolve_percentile_prices_from_rows(
         product_id=product_id,
         percentile=percentile_number,
         require_value=True,
+        verify_provenance=True,
     )
     rows = [row for row in target_rows if not global_emit_rows or not emit_row_matches_assigned_group(row, active_groups)]
     rows.extend(global_emit_rows)
@@ -1228,6 +1324,7 @@ def load_percentile_price_cache(
             )
         )
         .where(CompetitorPricePercentile.price_format_id == price_format_id)
+        .where(verified_emit_aggregate_scope(db, price_format_id))
         .where(CompetitorPricePercentile.value.is_not(None))
         .order_by(
             CompetitorPricePercentile.product_id.asc(),
@@ -1244,6 +1341,7 @@ def load_percentile_price_cache(
         product_ids=requested_product_ids,
         require_value=True,
         pricing_projection=True,
+        verify_provenance=True,
     )
     rows = [row for row in target_rows if not global_emit_rows or not emit_row_matches_assigned_group(row, active_groups)]
     rows.extend(global_emit_rows)
@@ -2847,6 +2945,22 @@ def calculate_prices(
     force_new_price_list: bool = False,
     lock_lease: PricingWorkflowLockLease | PricingWorkflowTransactionLockLease | None = None,
 ) -> int:
+    with db.begin_nested():
+        count = _calculate_prices_in_transaction(
+            db=db, price_format_code=price_format_code, price_list_number=price_list_number,
+            as_of=as_of, activation_date=activation_date, user=user, region_id=region_id,
+            force_new_price_list=force_new_price_list, lock_lease=lock_lease,
+        )
+    db.commit()
+    return count
+
+
+def _calculate_prices_in_transaction(
+    *, db: Session, price_format_code: str, price_list_number: str, as_of: date,
+    activation_date: date | None, user: str, region_id: int | None,
+    force_new_price_list: bool,
+    lock_lease: PricingWorkflowLockLease | PricingWorkflowTransactionLockLease | None,
+) -> int:
     pf = db.execute(select(PriceFormat).where(PriceFormat.code == price_format_code)).scalars().first()
     if not pf:
         # MVP: allow calculating on an empty DB by creating the price format from mock data.
@@ -2871,10 +2985,15 @@ def calculate_prices(
 
     # Direct/legacy generation must serialize with workflow generation too.
     # The function's existing final commit releases this transaction lock.
-    if lock_lease is None:
-        acquire_transaction_write_locks(db, price_format_ids=[int(pf.id)])
-    else:
-        lock_lease.acquire(price_format_ids=[int(pf.id)])
+    lock_lease = lock_lease or PricingWorkflowTransactionLockLease(db)
+    requirements = required_emit_inputs(db, pf)
+    formats, sources = emit_pricing_lock_scope(db, pf, requirements)
+    lock_lease.acquire(price_format_ids=formats, source_ids=sources)
+    requirements = required_emit_inputs(db, pf)
+    if emit_pricing_lock_scope(db, pf, requirements) != (formats, sources):
+        raise ValueError(f"Emit pricing scope changed while locking format {pf.code} ({pf.id}); retry")
+    emit_cache = load_percentile_price_cache(db, pf.id) if requirements else None
+    require_emit_pricing_ready(db, pf, requirements=requirements, price_cache=emit_cache)
 
     def _get_defaults() -> dict:
         return data.PRICING_SETTINGS_BY_FORMAT.get(price_format_code) or data.PRICING_SETTINGS_BY_FORMAT.get(
@@ -3124,7 +3243,6 @@ def calculate_prices(
     )
     if not products:
         # MVP: allow creating a price list before importing products.
-        db.commit()
         return 0
 
     active_lists = _active_lists_for_format(db, pf.id, as_of)
@@ -3148,6 +3266,7 @@ def calculate_prices(
         branch_id=branch_id,
     )
     percentile_price_cache = (
+        emit_cache if emit_cache is not None else
         load_percentile_price_cache(db, pf.id, product_ids=[int(product.id) for product in products])
         if percentile_mode
         else None
@@ -3277,5 +3396,9 @@ def calculate_prices(
         snapshot["generationReconciliation"] = stock_snapshot.reconciliation
         pl.run_snapshot_json = json.dumps(snapshot, ensure_ascii=False, default=str)
 
-    db.commit()
+    if requirements:
+        current_cache = load_percentile_price_cache(db, pf.id)
+        require_emit_pricing_ready(db, pf, price_cache=current_cache)
+        if current_cache != emit_cache or required_emit_inputs(db, pf) != requirements:
+            raise ValueError(f"Emit pricing inputs changed during generation for format {pf.code} ({pf.id}); retry")
     return count

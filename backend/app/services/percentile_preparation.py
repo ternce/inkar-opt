@@ -247,9 +247,19 @@ def mark_percentile_preparation_ready_for_catalog(
     price_format_ids: list[int],
     reason: str = "",
 ) -> int:
+    from .pricing import emit_pricing_readiness
+
     now = now_kz_naive()
     ready = 0
     for price_format_id in sorted({int(item) for item in price_format_ids if int(item) > 0}):
+        pf = db.get(PriceFormat, price_format_id)
+        readiness = emit_pricing_readiness(db, pf) if pf else None
+        if readiness and readiness["missingSources"]:
+            row = _status_row(db, price_format_id)
+            row.status = "stale"
+            row.last_error = _json(readiness["missingSources"])
+            row.updated_at = now
+            continue
         rows_count = _catalog_percentile_rows_count(db, price_format_id)
         if rows_count <= 0:
             continue
@@ -270,6 +280,8 @@ def mark_percentile_preparation_ready_for_catalog(
 
 
 def percentile_preparation_to_dict(db: Session, price_format_id: int) -> dict[str, Any]:
+    from .pricing import emit_pricing_readiness
+
     started_at = time.perf_counter()
     row = db.get(PriceFormatPercentilePreparation, price_format_id)
     fallback_reason = ""
@@ -293,16 +305,24 @@ def percentile_preparation_to_dict(db: Session, price_format_id: int) -> dict[st
         rows_count,
         fallback_reason or "none",
     )
+    pf = db.get(PriceFormat, price_format_id)
+    emit_readiness = emit_pricing_readiness(db, pf) if pf else {"code": "NOT_REQUIRED", "missingSources": []}
+    status = row.status or "not_configured"
+    last_error = row.last_error or ""
+    if emit_readiness["missingSources"] and status not in ACTIVE_PREPARATION_STATUSES:
+        status = "stale"
+        last_error = _json(emit_readiness["missingSources"])
     return {
         "priceFormatId": price_format_id,
-        "status": row.status or "not_configured",
+        "status": status,
+        "emitReadiness": emit_readiness,
         "sourceRefreshId": row.source_refresh_id or "",
         "sourceRefreshedAt": local_iso(row.source_refreshed_at) if row.source_refreshed_at else "",
         "startedAt": local_iso(row.started_at) if row.started_at else "",
         "completedAt": local_iso(row.completed_at) if row.completed_at else "",
         "failedAt": local_iso(row.failed_at) if row.failed_at else "",
-        "lastError": row.last_error or "",
-        "message": _status_message(row.status or "not_configured", row.last_error or ""),
+        "lastError": last_error,
+        "message": _status_message(status, last_error),
         "rowsCount": rows_count,
         "configurationFingerprint": row.configuration_fingerprint or "",
         "jobId": row.job_id or "",
@@ -455,6 +475,9 @@ def run_percentile_preparation_job(job_id: str) -> dict[str, Any] | None:
         if job.status not in ACTIVE_JOB_STATUSES:
             return job_to_dict(job)
         price_format_id = int(job.price_format_id)
+        pf = db.get(PriceFormat, price_format_id)
+        if pf is None:
+            raise ValueError(f"Price format {price_format_id} is unavailable")
         row = _status_row(db, price_format_id)
         expected = _job_payload(job)
         config = percentile_configuration(db, price_format_id)
@@ -476,9 +499,13 @@ def run_percentile_preparation_job(job_id: str) -> dict[str, Any] | None:
         row.updated_at = row.started_at
         db.commit()
 
+        from .pricing import emit_pricing_lock_scope, require_emit_pricing_ready, required_emit_inputs
+
+        formats, sources = emit_pricing_lock_scope(db, pf, required_emit_inputs(db, pf))
         acquire_transaction_write_locks(
             db,
-            price_format_ids=[price_format_id],
+            price_format_ids=formats,
+            source_ids=sources,
             retry_timeout_seconds=5.0,
             retry_interval_seconds=0.2,
         )
@@ -503,6 +530,7 @@ def run_percentile_preparation_job(job_id: str) -> dict[str, Any] | None:
             enqueue_percentile_preparation(db=db, price_format_id=price_format_id, reason="configuration_changed_during_preparation")
             return job_to_dict(job) if job is not None else None
 
+        require_emit_pricing_ready(db, pf)
         rows_count = _catalog_percentile_rows_count(db, price_format_id)
         job = db.get(Job, job_id)
         row = _status_row(db, price_format_id)
@@ -597,10 +625,16 @@ def retry_waiting_percentile_preparations(*, db: Session, start_worker: bool = T
 
 
 def ensure_percentile_ready_for_generation(db: Session, pf: PriceFormat) -> None:
+    from .pricing import require_emit_pricing_ready
+
     mode = str(pf.competitor_price_mode or "regular").strip().lower()
     if mode not in {"percentile", "mixed"}:
+        require_emit_pricing_ready(db, pf)
         return
     status = percentile_preparation_to_dict(db, int(pf.id))
+    if status["emitReadiness"]["missingSources"]:
+        raise ValueError(f"Emit pricing blocked for format {pf.code} ({pf.id}), branch {pf.branch}: "
+                         + _json(status["emitReadiness"]["missingSources"]))
     if status["status"] == "ready" and int(status.get("rowsCount") or 0) > 0:
         return
     raise ValueError(f"percentile preparation is not ready: {status['status']} {status.get('lastError') or ''}".strip())

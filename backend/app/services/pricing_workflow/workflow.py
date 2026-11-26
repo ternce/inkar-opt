@@ -22,7 +22,10 @@ from ..competitor_matching import rebuild_competitor_prices_for_selected
 from ..competitor_price_lists import list_competitor_price_lists, save_selected_competitor_price_lists_only
 from ..competitor_assignments import get_assigned_competitor_price_lists
 from ..percentile_preparation import enqueue_percentile_preparation, ensure_percentile_ready_for_generation
-from ..pricing import AMBIGUOUS_LIST_TYPES, calculate_price_zone, calculate_prices, reference_branch_id_for_price_format
+from ..pricing import (
+    AMBIGUOUS_LIST_TYPES, calculate_price_zone, calculate_prices, emit_pricing_lock_scope,
+    reference_branch_id_for_price_format, require_emit_pricing_ready, required_emit_inputs,
+)
 from ...timezone import local_iso, now_kz_naive
 from .analytics import build_workflow_analytics
 from .snapshot import build_generate_snapshot, dumps_snapshot, loads_snapshot
@@ -328,9 +331,17 @@ def create_workflow_run(*, db: Session, payload: dict) -> PricingWorkflowRun:
     try:
         capacity_slot.__enter__()
         lease.__enter__()
+        requested_emit = any(
+            isinstance(item, dict) and item.get("enabled") is not False
+            and ":emit:" in f":{item.get('id') or item.get('sourceId') or ''}"
+            for item in percentile_sources
+        )
+        format_ids, emit_source_ids = emit_pricing_lock_scope(
+            db, pf, required_emit_inputs(db, pf), include_canonical=requested_emit,
+        )
         lease.acquire(
-            price_format_ids=[int(pf.id)],
-            source_ids=selected_ids,
+            price_format_ids=format_ids,
+            source_ids=[*selected_ids, *emit_source_ids],
             retry_timeout_seconds=workflow_lock_retry_timeout_seconds(),
             stage="workflow_initial_lock",
         )
@@ -399,6 +410,7 @@ def create_workflow_run(*, db: Session, payload: dict) -> PricingWorkflowRun:
             output_rows=len(active_source_ids),
         )
         selected_count = len(active_source_ids)
+        require_emit_pricing_ready(db, pf)
         if mode == "regular" and selected_count <= 0:
             raise ValueError("selected competitor sources are not available for calculation")
         if mode == "percentile" and selected_percentile_count <= 0:
