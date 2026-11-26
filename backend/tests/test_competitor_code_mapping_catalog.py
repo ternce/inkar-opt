@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 import logging
 
+import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -898,13 +899,13 @@ def test_provisor_mapping_preserves_items_count_and_does_not_double_count_positi
     assert price_list.matched_positive_items_count == 1
 
     remap_payload = {**payload, "ourProductId": replacement_product.id}
-    remapped = create_competitor_code_mapping(remap_payload, db, _admin())
-    db.refresh(price_list)
-    assert remapped["touchedItems"] == 3
-    assert price_list.items_count == 73
-    assert price_list.matched_positive_items_count == 1
+    with pytest.raises(HTTPException) as conflict:
+        create_competitor_code_mapping(remap_payload, db, _admin())
+    assert conflict.value.status_code == 409
+    db.refresh(replacement_product)
+    assert replacement_product.provisor_goods_id is None
 
-    confidence_payload = {**remap_payload, "confidence": 87}
+    confidence_payload = {**payload, "confidence": 87}
     rescored = create_competitor_code_mapping(confidence_payload, db, _admin())
     db.refresh(price_list)
     assert rescored["touchedItems"] == 3
@@ -1746,7 +1747,7 @@ def test_manual_confirm_reuses_global_source_key_and_reject_is_source_specific()
             "status": "mapped",
             "itemId": source.id,
             "sourceMatchKey": source_match_key(platform="provisor", source_external_key=8888),
-            "ourProductId": other.id,
+            "ourProductId": product.id,
         },
         db,
         _admin(),
@@ -1763,7 +1764,7 @@ def test_manual_confirm_reuses_global_source_key_and_reject_is_source_specific()
     )
 
     assert first["id"] == second["id"]
-    assert second["ourProductId"] == other.id
+    assert second["ourProductId"] == product.id
     assert db.query(CompetitorCodeMapping).filter_by(source_match_key=source_match_key(platform="provisor", source_external_key=8888)).count() == 1
     assert rejected["status"] == "rejected"
     assert rejected["sourceMatchKey"] == source_match_key(platform="provisor", source_external_key=9999)

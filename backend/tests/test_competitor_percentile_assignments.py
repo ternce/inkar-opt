@@ -27,7 +27,7 @@ from backend.app.models import (
 from backend.app.services.competitor_percentiles import (
     MULTI_PRICE_PERCENTILE_MODE,
     REGULAR_COMPETITOR_SCOPE,
-    _fanout_emit_percentiles_postgresql_multi_target,
+    _copy_emit_percentiles_postgresql_multi_target,
     recalculate_emit_percentiles_globally,
     recalculate_percentiles_for_price_lists,
 )
@@ -1776,7 +1776,7 @@ def test_postgresql_emit_fanout_multi_target_uses_one_set_based_copy():
         {"price_list_id": 102, "branch_name": "Astana", "competitor_name": "Emit", "source_key": "emit:1107"},
     ]
 
-    summary = _fanout_emit_percentiles_postgresql_multi_target(
+    summary = _copy_emit_percentiles_postgresql_multi_target(
         db=fake_db,
         source_price_format_id=4,
         target_price_format_ids=[4, 5, 5, 6, 6, 7],
@@ -1809,7 +1809,7 @@ def test_postgresql_emit_fanout_multi_target_uses_one_set_based_copy():
 def test_postgresql_emit_fanout_multi_target_empty_after_source_exclusion_is_noop():
     fake_db = _FakePostgresFanoutSession(canonical_rows=4, targets=())
 
-    summary = _fanout_emit_percentiles_postgresql_multi_target(
+    summary = _copy_emit_percentiles_postgresql_multi_target(
         db=fake_db,
         source_price_format_id=4,
         target_price_format_ids=[4, 4],
@@ -1826,7 +1826,7 @@ def test_postgresql_emit_fanout_multi_target_validates_total_and_per_target_coun
     fake_db = _FakePostgresFanoutSession(canonical_rows=4, targets=(5, 6), actual_rows=7)
 
     with pytest.raises(RuntimeError, match="Emit percentile fanout row-count mismatch"):
-        _fanout_emit_percentiles_postgresql_multi_target(
+        _copy_emit_percentiles_postgresql_multi_target(
             db=fake_db,
             source_price_format_id=4,
             target_price_format_ids=[5, 6],
@@ -2344,6 +2344,7 @@ def test_emit_percentile_rebuild_materializes_global_catalog_for_assigned_format
             CompetitorPriceListItem(
                 price_list_id=price_list.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=555,
                 distributor_goods_id="555",
                 distributor_price=Decimal("100"),
@@ -2351,6 +2352,7 @@ def test_emit_percentile_rebuild_materializes_global_catalog_for_assigned_format
             CompetitorPriceListItem(
                 price_list_id=price_list.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=555,
                 distributor_goods_id="555",
                 distributor_price=Decimal("200"),
@@ -2466,6 +2468,7 @@ def test_global_emit_reuse_authorizes_duplicate_logical_cpl_rows_without_fanout(
             CompetitorPriceListItem(
                 price_list_id=refreshed.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=1106001,
                 distributor_goods_id="1106001",
                 distributor_price=value,
@@ -2594,6 +2597,7 @@ def test_global_emit_reuse_authorizes_production_sized_legacy_source_key_sibling
             CompetitorPriceListItem(
                 price_list_id=canonical.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=1108001,
                 distributor_goods_id="1108001",
                 distributor_price=Decimal("100"),
@@ -2601,6 +2605,7 @@ def test_global_emit_reuse_authorizes_production_sized_legacy_source_key_sibling
             CompetitorPriceListItem(
                 price_list_id=canonical.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=1108001,
                 distributor_goods_id="1108001",
                 distributor_price=Decimal("200"),

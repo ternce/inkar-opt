@@ -7,7 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -1856,6 +1856,7 @@ def test_emit_percentile_rebuild_maps_unmatched_raw_rows_by_goods_id():
     db = _session()
     pf = _format(db, price_format_id=4)
     product = _product(db, code="163571", cost=100)
+    product.name = "Catalog medicine N10"
     product.provisor_goods_id = 163571
     price_list = CompetitorPriceList(
         price_format_id=pf.id,
@@ -1876,6 +1877,7 @@ def test_emit_percentile_rebuild_maps_unmatched_raw_rows_by_goods_id():
                 price_list_id=price_list.id,
                 product_id=None,
                 provisor_goods_id=163571,
+                name=product.name,
                 filial_id=1106,
                 distributor_price=price,
                 matched_sku="",
@@ -1902,7 +1904,39 @@ def test_emit_percentile_rebuild_maps_unmatched_raw_rows_by_goods_id():
     assert round(by_percentile[60], 3) == 9063.476
 
 
-def test_percentile_price_generation_uses_precomputed_rows_without_raw_rebuild(monkeypatch):
+def _build_verified_emit_fixture(db, pf, product, monkeypatch, *, branch, value, source=None):
+    monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "false")
+    if source is None:
+        source = CompetitorPriceList(
+            price_format_id=pf.id, source_type="emit", source_key="emit:1106",
+            branch_name=branch, competitor_name="Emit International 1106",
+        )
+        db.add(source)
+        db.flush()
+    db.add(CompetitorPriceListItem(
+        price_list_id=source.id, product_id=product.id, name=product.name, distributor_price=value,
+    ))
+    db.flush()
+    assert recalculate_competitor_percentiles(
+        db=db, price_format_id=pf.id, source_price_list_ids=[source.id], require_assignment=False,
+    )["raw_price_rows"] == 1
+
+
+def _generate_with_emit_fixture(db, pf, number, verified_emit):
+    def generate():
+        return calculate_prices(
+            db=db, price_format_code=pf.code, price_list_number=number,
+            as_of=date.today(), activation_date=None, user="test", force_new_price_list=True,
+        )
+    if verified_emit:
+        return generate()
+    with pytest.raises(ValueError, match="BLOCKED_MISSING_PROVENANCE"):
+        generate()
+    assert db.scalar(select(PriceList.id).where(PriceList.number == number)) is None
+
+
+@pytest.mark.parametrize("verified_emit", [False, True], ids=["legacy-blocked", "verified"])
+def test_percentile_price_generation_uses_precomputed_rows_without_raw_rebuild(monkeypatch, verified_emit):
     import backend.app.services.pricing as pricing_service
 
     db = _session()
@@ -1946,22 +1980,18 @@ def test_percentile_price_generation_uses_precomputed_rows_without_raw_rebuild(m
     )
     db.flush()
     _activate_all_products_for_generation(db)
+    if verified_emit:
+        _build_verified_emit_fixture(db, pf, product, monkeypatch, source=emit_source,
+                                    branch=emit_source.branch_name, value=120)
 
     def fail_raw_rebuild(**_kwargs):
         raise AssertionError("raw competitor_price_list_items rebuild should not run during percentile generation")
 
     monkeypatch.setattr(pricing_service, "rebuild_competitor_prices_for_selected", fail_raw_rebuild)
 
-    count = calculate_prices(
-        db=db,
-        price_format_code=pf.code,
-        price_list_number="PCT-PRECOMPUTED-PL",
-        as_of=date.today(),
-        activation_date=None,
-        user="test",
-        force_new_price_list=True,
-    )
-
+    count = _generate_with_emit_fixture(db, pf, "PCT-PRECOMPUTED-PL", verified_emit)
+    if not verified_emit:
+        return
     assert count == 1
     calculated = db.query(CalculatedPrice).filter(CalculatedPrice.product_id == product.id).one()
     assert calculated.used_percentile is True
@@ -2178,7 +2208,8 @@ def test_mixed_price_generation_keeps_p10_and_p30_separate_candidates():
     assert prices[product.id][p30]["price"] == pytest.approx(170)
 
 
-def test_selected_emit_percentile_participates_when_stored_mode_is_regular():
+@pytest.mark.parametrize("verified_emit", [False, True], ids=["legacy-blocked", "verified"])
+def test_selected_emit_percentile_participates_when_stored_mode_is_regular(monkeypatch, verified_emit):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "regular"
@@ -2203,16 +2234,11 @@ def test_selected_emit_percentile_participates_when_stored_mode_is_regular():
         value=Decimal("6597.37"),
     )
     _activate_all_products_for_generation(db)
-
-    calculate_prices(
-        db=db,
-        price_format_code=pf.code,
-        price_list_number="EMIT-P10-REGULAR-MODE-PL",
-        as_of=date.today(),
-        activation_date=None,
-        user="test",
-        force_new_price_list=True,
-    )
+    if verified_emit:
+        _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("6597.37"))
+    _generate_with_emit_fixture(db, pf, "EMIT-P10-REGULAR-MODE-PL", verified_emit)
+    if not verified_emit:
+        return
 
     cp = db.query(CalculatedPrice).join(PriceList).filter(PriceList.number == "EMIT-P10-REGULAR-MODE-PL").one()
     assert cp.used_percentile is True
@@ -2261,7 +2287,8 @@ def test_selected_regular_percentile_participates_when_stored_mode_is_regular():
     assert float(cp.competitor_price) == pytest.approx(1299.20)
 
 
-def test_selected_emit_and_regular_percentiles_merge_with_physical_candidates():
+@pytest.mark.parametrize("verified_emit", [False, True], ids=["legacy-blocked", "verified"])
+def test_selected_emit_and_regular_percentiles_merge_with_physical_candidates(monkeypatch, verified_emit):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "regular"
@@ -2287,15 +2314,11 @@ def test_selected_emit_and_regular_percentiles_merge_with_physical_candidates():
     _stored_regular_percentile(db, product, identity="аманат", competitor="Аманат", percentile=10, value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
 
-    calculate_prices(
-        db=db,
-        price_format_code=pf.code,
-        price_list_number="PCT-MERGED-CANDIDATES-PL",
-        as_of=date.today(),
-        activation_date=None,
-        user="test",
-        force_new_price_list=True,
-    )
+    if verified_emit:
+        _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("1850.372"))
+    _generate_with_emit_fixture(db, pf, "PCT-MERGED-CANDIDATES-PL", verified_emit)
+    if not verified_emit:
+        return
 
     cp = db.query(CalculatedPrice).join(PriceList).filter(PriceList.number == "PCT-MERGED-CANDIDATES-PL").one()
     assert cp.used_percentile is True
@@ -2592,7 +2615,8 @@ def test_selected_percentile_configs_drive_effective_mode_without_updating_store
     assert percentile_cp.applied_source_name == percentile_source
 
 
-def test_workflow_regular_mode_persists_submitted_emit_percentile_and_generation_uses_it():
+@pytest.mark.parametrize("verified_emit", [False, True], ids=["legacy-blocked", "verified"])
+def test_workflow_regular_mode_persists_submitted_emit_percentile_and_generation_uses_it(monkeypatch, verified_emit):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "regular"
@@ -2608,6 +2632,8 @@ def test_workflow_regular_mode_persists_submitted_emit_percentile_and_generation
     )
     _stored_percentile(db, pf, product, source_key="emit:1106", region="Kazakhstan", competitor="Emit International 1106", percentile=10, value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
+    if verified_emit:
+        _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("1299.20"))
 
     run = create_workflow_run(
         db=db,
@@ -2620,6 +2646,11 @@ def test_workflow_regular_mode_persists_submitted_emit_percentile_and_generation
         ),
     )
 
+    if not verified_emit:
+        assert run.status == "error"
+        assert "BLOCKED_MISSING_PROVENANCE" in run.error
+        assert db.scalar(select(PriceList.id).where(PriceList.number == "WF-EMIT-PCT-PL")) is None
+        return
     assert run.status == "success", run.error
     cfg = db.query(CompetitorPrice).filter(CompetitorPrice.product_id.is_(None), CompetitorPrice.source_name == emit_source_name).one()
     assert cfg.source_name == emit_source_name
@@ -3020,6 +3051,7 @@ def test_emit_percentile_matches_excel_percentile_inc_customer_example():
     db = _session()
     pf = _format(db, price_format_id=4)
     product = _product(db, code="000000000001004334", cost=100)
+    product.name = "Catalog medicine N10"
     product.provisor_goods_id = 55562
     price_list = CompetitorPriceList(
         price_format_id=pf.id,
@@ -3085,6 +3117,7 @@ def test_emit_percentile_matches_excel_percentile_inc_customer_example():
                 price_list_id=price_list.id,
                 product_id=product.id,
                 provisor_goods_id=product.provisor_goods_id,
+                name=product.name,
                 distributor_price=price,
             )
         )
@@ -3136,6 +3169,7 @@ def test_emit_percentile_coverage_counts_all_matched_positive_products():
                 price_list_id=price_list.id,
                 product_id=product.id,
                 provisor_goods_id=product.provisor_goods_id,
+                name=product.name,
                 filial_id=1108,
                 distributor_price=1000 + idx,
                 matched_sku=product.code,
@@ -3268,6 +3302,7 @@ def _percentile_client_with_rows():
                     price_list_id=price_list.id,
                     product_id=with_competitor.id,
                     provisor_goods_id=with_competitor.provisor_goods_id,
+                    name=with_competitor.name,
                     distributor_price=price,
                 )
             )

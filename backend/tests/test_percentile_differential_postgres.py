@@ -109,9 +109,9 @@ def test_emit_percentile_differential_is_noop_exact_and_transactional(pg_engine,
         db.add(source)
         db.flush()
         db.add_all([
-            CompetitorPriceListItem(price_list_id=source.id, product_id=first.id, distributor_price=10),
-            CompetitorPriceListItem(price_list_id=source.id, product_id=first.id, distributor_price=20),
-            CompetitorPriceListItem(price_list_id=source.id, product_id=second.id, distributor_price=30),
+            CompetitorPriceListItem(price_list_id=source.id, product_id=first.id, name=first.name, distributor_price=10),
+            CompetitorPriceListItem(price_list_id=source.id, product_id=first.id, name=first.name, distributor_price=20),
+            CompetitorPriceListItem(price_list_id=source.id, product_id=second.id, name=second.name, distributor_price=30),
         ])
         db.commit()
         source_id = int(source.id)

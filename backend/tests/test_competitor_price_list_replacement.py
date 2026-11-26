@@ -463,7 +463,10 @@ def test_exact_goods_id_relink_links_null_product_id():
     row = CompetitorPriceList(price_format_id=None, source_type="provisor", source_key="unlinked")
     db.add(row)
     db.flush()
-    item = CompetitorPriceListItem(price_list_id=row.id, provisor_goods_id=1001, distributor_price=10, match_type="unmatched")
+    item = CompetitorPriceListItem(
+        price_list_id=row.id, provisor_goods_id=1001, distributor_price=10,
+        match_type="unmatched", name=product_a.name,
+    )
     db.add(item)
     db.flush()
 
@@ -508,8 +511,14 @@ def test_exact_goods_id_relink_is_scoped_to_requested_plk():
     db.flush()
     db.add_all(
         [
-            CompetitorPriceListItem(price_list_id=first.id, provisor_goods_id=1001, distributor_price=10, match_type="unmatched"),
-            CompetitorPriceListItem(price_list_id=second.id, provisor_goods_id=1001, distributor_price=11, match_type="unmatched"),
+            CompetitorPriceListItem(
+                price_list_id=first.id, provisor_goods_id=1001, distributor_price=10,
+                match_type="unmatched", name=product_a.name,
+            ),
+            CompetitorPriceListItem(
+                price_list_id=second.id, provisor_goods_id=1001, distributor_price=11,
+                match_type="unmatched", name=product_a.name,
+            ),
         ]
     )
     db.flush()

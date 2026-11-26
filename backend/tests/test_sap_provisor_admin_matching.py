@@ -495,12 +495,14 @@ def test_concurrent_admin_updates_for_one_goods_id_have_one_winner(tmp_path, mon
         db.commit()
 
     goods_lock = threading.Lock()
+    lock_owners = sap_provisor_matching.lock_primary_goods_owners
 
-    def transaction_lock(db, _goods_id):
+    def transaction_lock(db, product_ids, goods_ids):
         goods_lock.acquire()
         event.listen(db, "after_commit", lambda _session: goods_lock.release(), once=True)
+        return lock_owners(db, product_ids, goods_ids)
 
-    monkeypatch.setattr(sap_provisor_matching, "_lock_goods_identity", transaction_lock)
+    monkeypatch.setattr(sap_provisor_matching, "lock_primary_goods_owners", transaction_lock)
     barrier = threading.Barrier(2)
     successes: list[int] = []
     failures: list[str] = []

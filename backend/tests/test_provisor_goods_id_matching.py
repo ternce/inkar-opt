@@ -236,7 +236,7 @@ def test_reference_filial_sync_uses_batch_lookup_without_per_product_selects():
         db.refresh(product)
     assert [product.provisor_goods_id for product in products] == [9000, 9001, 9002]
     assert stats["updated_total"] == 3
-    assert len(statements) == 2
+    assert len(statements) == 4  # Reference rows, catalog, locked owners, manual owners.
 
 
 def test_reference_filial_sync_skips_ambiguous_branch_stock_lookup():
@@ -356,7 +356,7 @@ def test_product_rebuild_matches_non_reference_filial_by_goods_id():
     assert stats["matchedByGoodsId"] >= 1
 
 
-def test_manual_goods_id_mapping_overrides_product_field_in_product_rebuild():
+def test_stale_manual_goods_id_mapping_cannot_override_reference_owner_in_product_rebuild():
     db = _session()
     pf = _price_format(db)
     auto_product = _product(db, code="AUTO-SKU", name="Auto Product")
@@ -395,7 +395,7 @@ def test_manual_goods_id_mapping_overrides_product_field_in_product_rebuild():
     db.refresh(auto_product)
     db.refresh(target_item)
     assert auto_product.provisor_goods_id == 888001
-    assert target_item.product_id == manual_product.id
+    assert target_item.product_id == auto_product.id
     assert target_item.match_type == "provisor_goods_id"
 
 

@@ -1627,6 +1627,46 @@ def test_concurrent_dependency_updates_are_not_lost(pg_engine, monkeypatch):
         assert int(after) == int(before) + 2
 
 
+def test_provisor_manual_task_waits_for_goods_before_locking_product(pg_engine):
+    from backend.app.models import AppUser
+    from backend.app.services.manual_matching_assignments import lock_manual_matching_task
+    from backend.app.services.provisor_identity import assign_primary_goods_ids
+
+    with Session(pg_engine) as db:
+        product = Product(code=f"LOCK-{uuid.uuid4().hex}", name="Provisor lock test", cost=1)
+        db.add(product)
+        db.flush()
+        product_id = product.id
+        db.commit()
+    goods_id = 800_000_000 + product_id
+    manual_waiting = threading.Event()
+
+    def manual_decision():
+        with Session(pg_engine) as db:
+            db.execute(text("SET LOCAL lock_timeout = '5s'"))
+            connection = db.connection()
+
+            @event.listens_for(connection, "before_cursor_execute")
+            def detect_goods_lock(_conn, _cursor, statement, _params, _context, _many):
+                if "pg_advisory_xact_lock" in statement:
+                    manual_waiting.set()
+
+            lock_manual_matching_task(
+                db, product_id, AppUser(role="admin"), require_unmapped=False,
+                provisor_goods_id=goods_id,
+            )
+            assert db.get(Product, product_id).provisor_goods_id == goods_id
+
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(pg_engine) as writer:
+        writer.execute(text("SET LOCAL lock_timeout = '3s'"))
+        writer.execute(text("SELECT pg_advisory_xact_lock(:goods_id)"), {"goods_id": goods_id})
+        decision = pool.submit(manual_decision)
+        assert manual_waiting.wait(timeout=4)
+        assert assign_primary_goods_ids(writer, {product_id: goods_id}) == {}
+        writer.commit()
+        decision.result(timeout=6)
+
+
 def test_shadow_match_uses_legacy_semantics_without_active_side_effects(
     pg_engine, source_id, monkeypatch
 ):
@@ -1976,18 +2016,23 @@ def test_bounded_connection_pool_exhaustion_recovers(pg_engine):
         bounded.dispose()
 
 
-def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str) -> dict:
+def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str, provisor: bool = False) -> dict:
     _enable_dual_write(monkeypatch)
     token = uuid.uuid4().hex
     with Session(pg_engine) as db:
         price_format = PriceFormat(code=f"CACHE-{label}-{token}", name="Cache", branch="test")
         first_product = Product(code=f"CACHE-A-{token}", name=f"Cache Medicine A {token}", cost=1)
         second_product = Product(code=f"CACHE-B-{token}", name=f"Cache Medicine B {token}", cost=1)
+        if provisor:
+            first_product.name = "Furacilin 20 mg N10 tablets"
+            second_product.name = "Furacilin 20 mg N100 tablets"
+            first_product.provisor_goods_id = int(token[:9], 16) + 100_000_000_000
+            second_product.provisor_goods_id = first_product.provisor_goods_id + 1
         db.add_all([price_format, first_product, second_product])
         db.flush()
         source = CompetitorPriceList(
             price_format_id=price_format.id,
-            source_type="manual",
+            source_type="provisor" if provisor else "manual",
             source_key=f"cache:{label}:{token}",
             display_name="Cache source",
             supplier="Cache supplier",
@@ -2003,6 +2048,7 @@ def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str) -> dic
                 raw_name=first_product.name,
                 distributor_goods_name=first_product.name,
                 distributor_goods_id=f"A-{token}",
+                provisor_goods_id=first_product.provisor_goods_id,
                 distributor_price=Decimal("10"),
                 raw_json="{}",
             ),
@@ -2012,6 +2058,7 @@ def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str) -> dic
                 raw_name=second_product.name,
                 distributor_goods_name=second_product.name,
                 distributor_goods_id=f"B-{token}",
+                provisor_goods_id=second_product.provisor_goods_id,
                 distributor_price=Decimal("20"),
                 raw_json="{}",
             ),
@@ -2042,6 +2089,32 @@ def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str) -> dic
             "source_version_id": int(capture.version_id),
             "snapshot_id": int(snapshot.id),
         }
+
+
+def test_v10_provisor_snapshot_cannot_materialize_contradictory_assignment(pg_engine, monkeypatch):
+    fixture = _cache_materialization_fixture(pg_engine, monkeypatch, label="identity-guard", provisor=True)
+    monkeypatch.setenv("MATCH_CACHE_READ", "true")
+    monkeypatch.setenv("MATCH_CACHE_READ_MODE", "required")
+    with Session(pg_engine) as db:
+        snapshot = db.get(CompetitorMatchSnapshot, fixture["snapshot_id"])
+        assert "v10" in snapshot.matcher_version
+        with db.begin_nested() as materialization:
+            first = rebuild_competitor_prices_for_selected(db=db, price_format_id=fixture["price_format_id"])
+            warm = rebuild_competitor_prices_for_selected(db=db, price_format_id=fixture["price_format_id"])
+            assert first["_matchingCache"]["materializationReused"] is False
+            assert warm["_matchingCache"]["materializationReused"] is True
+            assert len(_physical_competitor_records(db, fixture["price_format_id"])) == 2
+            materialization.rollback()
+        decisions = db.scalars(select(CompetitorMatchSnapshotItem).where(
+            CompetitorMatchSnapshotItem.match_snapshot_id == snapshot.id,
+            CompetitorMatchSnapshotItem.product_id.is_not(None),
+        ).order_by(CompetitorMatchSnapshotItem.id)).all()
+        assert len(decisions) == 2
+        decisions[1].product_id = decisions[0].product_id
+        db.flush()
+        with pytest.raises(MatchingCacheConflict, match="Provisor identity"):
+            rebuild_competitor_prices_for_selected(db=db, price_format_id=fixture["price_format_id"])
+        assert not _physical_competitor_records(db, fixture["price_format_id"])
 
 
 def _physical_competitor_records(db: Session, price_format_id: int) -> list[dict]:
@@ -3414,3 +3487,151 @@ def test_concurrent_import_waits_for_shadow_and_publishes_new_source_version(
         assert db.get(CompetitorMatchSnapshot, snapshot_id).status == "ready"
         assert db.get(CompetitorSourceVersion, old_version_id).status == "superseded"
         assert db.get(CompetitorSourceVersion, new_version_id).status == "published"
+
+
+def test_phase16_rollout_with_reviewed_offers_and_revision_invalidation(pg_engine, monkeypatch):
+    from datetime import date, datetime
+    from backend.app.models import CompetitorPricePercentile, EmitAggregateProvenance
+    from backend.app.services.competitor_percentiles import recalculate_competitor_percentiles
+    from backend.app.services.pricing import calculate_prices, emit_pricing_readiness
+    from backend.app.services.pricing_workflow.locks import PricingWorkflowConflict, acquire_transaction_write_locks
+    from backend.app.services.provisor_identity import row_mapping_key_for_item
+    from backend.tests import test_pricing_engine_targeted_fixes as pricing_fixtures
+
+    fixture = _cache_materialization_fixture(pg_engine, monkeypatch, label="phase16-rollout", provisor=True)
+    monkeypatch.setenv("MATCH_CACHE_READ", "true")
+    monkeypatch.setenv("MATCH_CACHE_READ_MODE", "required")
+    monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "false")
+    token = uuid.uuid4().hex
+
+    with Session(pg_engine) as db:
+        v10 = db.get(CompetitorMatchSnapshot, fixture["snapshot_id"])
+        v9 = CompetitorMatchSnapshot(**{
+            column.key: getattr(v10, column.key) for column in CompetitorMatchSnapshot.__table__.columns
+            if column.key not in {"id", "matcher_version", "status", "published_at"}
+        }, matcher_version="legacy-context-scoped-decisions-v9", status="published", published_at=now_kz_naive())
+        db.add(v9)
+        db.flush()
+        v10_decisions = db.scalars(select(CompetitorMatchSnapshotItem).where(
+            CompetitorMatchSnapshotItem.match_snapshot_id == v10.id,
+        )).all()
+        for decision in v10_decisions:
+            db.add(CompetitorMatchSnapshotItem(**{
+                column.key: getattr(decision, column.key) for column in CompetitorMatchSnapshotItem.__table__.columns
+                if column.key not in {"id", "match_snapshot_id"}
+            }, match_snapshot_id=v9.id))
+        snapshot = rebuild_competitor_prices_for_selected(db=db, price_format_id=fixture["price_format_id"])
+        assert snapshot["_matchingCache"]["matchingSnapshotIds"] == [v10.id]
+        assert len(_physical_competitor_records(db, fixture["price_format_id"])) == 2
+        v10.status = "published"
+        v10.published_at = now_kz_naive()
+
+        target = PriceFormat(code=f"REHEARSAL-{token}", name="Almaty pricing", branch="Almaty")
+        other = PriceFormat(code=f"CONTROL-{token}", name="Astana control", branch="Astana")
+        right = db.get(Product, v10_decisions[0].product_id)
+        wrong = Product(code=f"WRONG-{token}", name="Furacilin 20 mg N10 tablets", cost=100,
+                        provisor_goods_id=right.provisor_goods_id + 10)
+        db.add_all([target, other, wrong])
+        db.flush()
+        source = CompetitorPriceList(
+            price_format_id=target.id, source_type="provisor", source_key="emit:1106",
+            branch_name="Almaty", competitor_name="Emit",
+        )
+        db.add(source)
+        db.flush()
+        for format_, value in ((target, 120), (other, 115)):
+            db.add(CompetitorPricePercentile(
+                price_format_id=format_.id, product_id=right.id,
+                source_key="emit:1106" if format_ is target else "emit:1108",
+                branch_name=format_.branch, competitor_name="Emit", percentile=10, value=value,
+            ))
+        offers = [
+            CompetitorPriceListItem(price_list_id=source.id, product_id=owner.id, provisor_goods_id=goods,
+                                    distributor_goods_id=key, name=name, distributor_price=price)
+            for key, owner, goods, name, price in (
+                ("primary", right, right.provisor_goods_id, right.name, 130),
+                ("approved", right, 62413, right.name, 150),
+                ("rejected", right, right.provisor_goods_id, right.name, 25),
+                ("wrong", wrong, wrong.provisor_goods_id, "Furacilin 20 mg N100 tablets", 20),
+            )
+        ]
+        db.add_all(offers)
+        db.flush()
+        approvals = [
+            CompetitorCodeMapping(platform="provisor", source_match_key=row_mapping_key_for_item(offer),
+                                  status=status, our_product_id=right.id, approved_at=datetime(2026, 1, 1),
+                                  created_by="fixture-reviewer")
+            for offer, status in zip(offers[1:3], ("mapped", "rejected"))
+        ]
+        db.add_all(approvals)
+        approval_revision = bump_dependency_revision(db=db, scope_type=MANUAL_CODE_MAPPINGS, scope_key="global")
+        catalog_revision = bump_dependency_revision(db=db, scope_type=PRODUCT_CATALOG, scope_key="global")
+        db.flush()
+        pricing_fixtures._assign_emit_percentile_config(
+            db, target, source_key="emit:1106", region="Almaty", competitor="Emit", percentile=10,
+        )
+        pricing_fixtures._branch_stock(db, right)
+        pricing_fixtures._branch_cost(db, right, cost=100)
+        pricing_fixtures._active_stock_reference(db, rows_count=1)
+        pricing_fixtures._active_cost_reference(db, rows_count=1)
+        ids = target.id, other.id, source.id, right.id, [row.id for row in approvals], v9.id, v10.id
+        assert approval_revision.revision > 0 and catalog_revision.revision > 0
+        assert emit_pricing_readiness(db, target)["code"] == "BLOCKED_MISSING_PROVENANCE"
+        assert not competitor_matching_service.provisor_offer_has_compatible_identity(wrong.name, offers[-1].name)
+        with pytest.raises(MatchingCacheConflict, match="dependency revision mismatch"):
+            rebuild_competitor_prices_for_selected(db=db, price_format_id=fixture["price_format_id"])
+        assert len(_physical_competitor_records(db, fixture["price_format_id"])) == 2
+        db.commit()
+
+    target_id, other_id, source_id, product_id, approval_ids, v9_id, v10_id = ids
+    with Session(pg_engine) as writer, Session(pg_engine) as reader, Session(pg_engine) as rival:
+        target = writer.get(PriceFormat, target_id)
+        original = select(CompetitorPricePercentile.value).where(CompetitorPricePercentile.price_format_id == target_id)
+        acquire_transaction_write_locks(writer, price_format_ids=[target_id], source_ids=[source_id])
+        # Before-images stay available across the failed transaction and retry.
+        archive = {
+            "aggregate": writer.execute(text("SELECT to_jsonb(p) FROM competitor_price_percentiles p WHERE price_format_id=:id"),
+                                        {"id": target_id}).scalars().all(),
+            "offers": writer.execute(text("SELECT to_jsonb(i) FROM competitor_price_list_items i WHERE price_list_id=:id"),
+                                      {"id": source_id}).scalars().all(),
+            "approvals": writer.execute(text("SELECT to_jsonb(a) FROM competitor_code_mappings a WHERE id=ANY(:ids)"),
+                                        {"ids": approval_ids}).scalars().all(),
+            "snapshots": writer.execute(text("SELECT to_jsonb(s) FROM competitor_match_snapshots s WHERE id=ANY(:ids)"),
+                                         {"ids": [v9_id, v10_id]}).scalars().all(),
+            "dependencies": build_dependency_vector(db=writer).as_dict(),
+        }
+        assert archive["aggregate"][0]["value"] == 120
+        assert len(archive["offers"]) == 4
+        assert {row["status"] for row in archive["approvals"]} == {"mapped", "rejected"}
+        assert {row["created_by"] for row in archive["approvals"]} == {"fixture-reviewer"}
+        assert {row["status"] for row in archive["snapshots"]} == {"published"}
+
+        def rebuild():
+            acquire_transaction_write_locks(writer, price_format_ids=[target_id], source_ids=[source_id])
+            return recalculate_competitor_percentiles(
+                db=writer, price_format_id=target_id, source_price_list_ids=[source_id], require_assignment=False,
+            )
+
+        assert rebuild()["raw_price_rows"] == 2
+        assert reader.scalar(original) == 120
+        with pytest.raises(PricingWorkflowConflict):
+            acquire_transaction_write_locks(rival, price_format_ids=[target_id], retry_timeout_seconds=0.1)
+        writer.rollback()
+        assert reader.scalar(original) == 120
+        assert reader.get(EmitAggregateProvenance, target_id) is None
+        assert rebuild()["raw_price_rows"] == 2
+        assert emit_pricing_readiness(writer, target)["code"] == "READY"
+        writer.commit()
+        assert reader.scalar(select(CompetitorPricePercentile.value).where(
+            CompetitorPricePercentile.price_format_id == other_id,
+        )) == 115
+        number = f"REHEARSAL-{token}"
+        assert calculate_prices(db=writer, price_format_code=target.code, price_list_number=number,
+                                as_of=date.today(), activation_date=None, user="fixture", force_new_price_list=True) == 1
+        result = writer.scalars(select(CalculatedPrice).join(PriceList).where(PriceList.number == number)).one()
+        assert result.product_id == product_id and result.lowest_competitor_price == Decimal("132")
+        writer.get(CompetitorCodeMapping, approval_ids[0]).status = "rejected"
+        bump_dependency_revision(db=writer, scope_type=MANUAL_CODE_MAPPINGS, scope_key="global")
+        assert emit_pricing_readiness(writer, target)["code"] == "BLOCKED_STALE_PROVENANCE"
+        assert result.lowest_competitor_price == Decimal("132")
+        writer.rollback()
