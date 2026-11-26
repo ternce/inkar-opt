@@ -1498,7 +1498,7 @@ def test_fixed_markup_zone_uses_lowest_available_competitor_when_list_bypasses_s
     assert debug["zone"] == "left"
 
 
-def test_fixed_price_reference_includes_selected_emit_percentile_when_stored_mode_is_regular():
+def test_fixed_price_reference_includes_selected_emit_percentile_when_stored_mode_is_regular(monkeypatch):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "regular"
@@ -1513,16 +1513,7 @@ def test_fixed_price_reference_includes_selected_emit_percentile_when_stored_mod
         competitor="Emit International 1106",
         percentile=10,
     )
-    _stored_percentile(
-        db,
-        pf,
-        product,
-        source_key="emit:1106",
-        region="Kazakhstan",
-        competitor="Emit International 1106",
-        percentile=10,
-        value=Decimal("1299.20"),
-    )
+    _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
 
     calculate_prices(
@@ -1827,6 +1818,7 @@ def test_emit_multi_price_same_list_goods_id_keeps_all_prices():
                 price_list_id=price_list.id,
                 product_id=product.id,
                 provisor_goods_id=163571,
+                name=product.name,
                 filial_id=1106,
                 distributor_price=price,
                 matched_sku=product.code,
@@ -1904,7 +1896,7 @@ def test_emit_percentile_rebuild_maps_unmatched_raw_rows_by_goods_id():
     assert round(by_percentile[60], 3) == 9063.476
 
 
-def _build_verified_emit_fixture(db, pf, product, monkeypatch, *, branch, value, source=None):
+def _build_verified_emit_fixture(db, pf, product, monkeypatch, *, branch, value=None, values=None, source=None):
     monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "false")
     if source is None:
         source = CompetitorPriceList(
@@ -1913,13 +1905,17 @@ def _build_verified_emit_fixture(db, pf, product, monkeypatch, *, branch, value,
         )
         db.add(source)
         db.flush()
-    db.add(CompetitorPriceListItem(
-        price_list_id=source.id, product_id=product.id, name=product.name, distributor_price=value,
-    ))
+    prices = (value,) if values is None else values
+    db.add_all(
+        CompetitorPriceListItem(
+            price_list_id=source.id, product_id=product.id, name=product.name, distributor_price=price,
+        )
+        for price in prices
+    )
     db.flush()
     assert recalculate_competitor_percentiles(
         db=db, price_format_id=pf.id, source_price_list_ids=[source.id], require_assignment=False,
-    )["raw_price_rows"] == 1
+    )["raw_price_rows"] == len(prices)
 
 
 def _generate_with_emit_fixture(db, pf, number, verified_emit):
@@ -1999,7 +1995,7 @@ def test_percentile_price_generation_uses_precomputed_rows_without_raw_rebuild(m
 
 
 def test_percentile_price_generation_does_not_recalculate_from_raw_rows(monkeypatch):
-    import backend.app.services.pricing as pricing_service
+    from backend.app.services import competitor_percentiles
 
     db = _session()
     pf = _format(db)
@@ -2025,32 +2021,19 @@ def test_percentile_price_generation_does_not_recalculate_from_raw_rows(monkeypa
             percentile_mode=MULTI_PRICE_PERCENTILE_MODE,
         )
     )
-    db.add(
-        CompetitorPricePercentile(
-            price_format_id=pf.id,
-            product_id=product.id,
-            branch_name="Emit International 1106",
-            competitor_name="Emit International 1106",
-            percentile_scope=REGIONAL_SCOPE,
-            percentile=30,
-            value=130,
-            source_count=37,
-            price_count=37,
-            used_price_count=37,
-            status="Calculated",
-        )
+    _build_verified_emit_fixture(
+        db, pf, product, monkeypatch, source=emit_source,
+        branch="Emit International 1106", value=Decimal("130"),
     )
-    db.flush()
     _activate_all_products_for_generation(db)
 
     def fail_percentile_recalculation(**_kwargs):
         raise AssertionError("raw Emit rows must not be read to recalculate percentiles during price generation")
 
     monkeypatch.setattr(
-        pricing_service,
-        "recalculate_competitor_percentiles_if_needed",
+        competitor_percentiles,
+        "recalculate_competitor_percentiles",
         fail_percentile_recalculation,
-        raising=False,
     )
 
     count = calculate_prices(
@@ -2069,12 +2052,12 @@ def test_percentile_price_generation_does_not_recalculate_from_raw_rows(monkeypa
     assert float(calculated.lowest_competitor_price) == 130.0
 
 
-def test_mixed_price_generation_selects_physical_when_it_wins():
+def test_mixed_price_generation_selects_physical_when_it_wins(monkeypatch):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "mixed"
     product = _product(db, code="MIX-PHYSICAL-WINS", cost=100)
-    _competitor(db, pf, product, "provisor:arai", Decimal("200"))
+    _competitor(db, pf, product, "provisor:128", Decimal("200"))
     percentile_source = _assign_emit_percentile_config(
         db,
         pf,
@@ -2083,16 +2066,7 @@ def test_mixed_price_generation_selects_physical_when_it_wins():
         competitor="Emit International 1106",
         percentile=10,
     )
-    _stored_percentile(
-        db,
-        pf,
-        product,
-        source_key="emit:1106",
-        region="Kazakhstan",
-        competitor="Emit International 1106",
-        percentile=10,
-        value=Decimal("220"),
-    )
+    _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("220"))
     _activate_all_products_for_generation(db)
 
     calculate_prices(
@@ -2107,7 +2081,7 @@ def test_mixed_price_generation_selects_physical_when_it_wins():
 
     cp = db.query(CalculatedPrice).filter(CalculatedPrice.product_id == product.id).one()
     assert cp.used_percentile is False
-    assert cp.applied_source_name == "provisor:arai"
+    assert cp.applied_source_name == "provisor:128"
     assert float(cp.competitor_price) == pytest.approx(200)
 
     pl = db.query(PriceList).filter(PriceList.number == "MIX-PHYSICAL-WINS-PL").one()
@@ -2116,7 +2090,7 @@ def test_mixed_price_generation_selects_physical_when_it_wins():
     assert prices[product.id][percentile_source]["price"] == pytest.approx(220)
 
 
-def test_mixed_price_generation_selects_percentile_when_it_wins_and_applies_coefficient_once():
+def test_mixed_price_generation_selects_percentile_when_it_wins_and_applies_coefficient_once(monkeypatch):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "mixed"
@@ -2131,16 +2105,7 @@ def test_mixed_price_generation_selects_percentile_when_it_wins_and_applies_coef
         percentile=10,
         coefficient=Decimal("1.10"),
     )
-    _stored_percentile(
-        db,
-        pf,
-        product,
-        source_key="emit:1106",
-        region="Kazakhstan",
-        competitor="Emit International 1106",
-        percentile=10,
-        value=Decimal("100"),
-    )
+    _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("100"))
     _activate_all_products_for_generation(db)
 
     calculate_prices(
@@ -2154,14 +2119,14 @@ def test_mixed_price_generation_selects_percentile_when_it_wins_and_applies_coef
     )
 
     cp = db.query(CalculatedPrice).filter(CalculatedPrice.product_id == product.id).one()
-    stored = db.query(CompetitorPricePercentile).one()
+    stored = db.query(CompetitorPricePercentile).filter_by(percentile=10, percentile_scope=REGIONAL_SCOPE).one()
     assert cp.used_percentile is True
     assert cp.applied_source_name == percentile_source
     assert float(cp.competitor_price) == pytest.approx(110)
     assert float(stored.value) == pytest.approx(100)
 
 
-def test_mixed_price_generation_keeps_p10_and_p30_separate_candidates():
+def test_mixed_price_generation_keeps_p10_and_p30_separate_candidates(monkeypatch):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "mixed"
@@ -2183,8 +2148,11 @@ def test_mixed_price_generation_keeps_p10_and_p30_separate_candidates():
         competitor="Emit International 1106",
         percentile=30,
     )
-    _stored_percentile(db, pf, product, source_key="emit:1106", region="Kazakhstan", competitor="Emit International 1106", percentile=10, value=Decimal("180"))
-    _stored_percentile(db, pf, product, source_key="emit:1106", region="Kazakhstan", competitor="Emit International 1106", percentile=30, value=Decimal("170"))
+    # With 11 sorted offers P10 and P30 are the second and fourth values.
+    _build_verified_emit_fixture(
+        db, pf, product, monkeypatch, branch="Kazakhstan",
+        values=(165, 170, 175, 180, 185, 190, 195, 200, 205, 210, 215),
+    )
     _activate_all_products_for_generation(db)
 
     calculate_prices(
@@ -2201,11 +2169,11 @@ def test_mixed_price_generation_keeps_p10_and_p30_separate_candidates():
     pl = db.query(PriceList).filter(PriceList.number == "MIX-P10-P30-PL").one()
     columns = _competitor_columns_for_price_list(db, pl, pf)
     prices = _competitor_prices_by_product(db, pf=pf, product_ids=[product.id], columns=columns)
-    assert cp.applied_source_name == p30
+    assert cp.applied_source_name == p10
     assert p10 in prices[product.id]
     assert p30 in prices[product.id]
-    assert prices[product.id][p10]["price"] == pytest.approx(180)
-    assert prices[product.id][p30]["price"] == pytest.approx(170)
+    assert prices[product.id][p10]["price"] == pytest.approx(170)
+    assert prices[product.id][p30]["price"] == pytest.approx(180)
 
 
 @pytest.mark.parametrize("verified_emit", [False, True], ids=["legacy-blocked", "verified"])
@@ -2395,25 +2363,22 @@ def test_targeted_percentile_cache_preserves_all_calculated_price_fields(monkeyp
             percentile=10,
             coefficient=Decimal("0.97"),
         )
-        _stored_percentile(
-            db,
-            pf,
-            emit_product,
-            source_key="emit:1106",
-            region="Kazakhstan",
-            competitor="Emit International 1106",
-            percentile=10,
-            value=Decimal("190"),
-        )
-        _stored_percentile(
-            db,
-            pf,
-            emit_product,
-            source_key="emit:1108",
-            region="Kazakhstan",
-            competitor="Emit International 1108",
-            percentile=10,
-            value=Decimal("205"),
+        sources = []
+        for filial, price in ((1106, 190), (1108, 205)):
+            source = CompetitorPriceList(
+                price_format_id=pf.id, source_type="emit", source_key=f"emit:{filial}",
+                branch_name="Kazakhstan", competitor_name=f"Emit International {filial}",
+            )
+            db.add(source)
+            db.flush()
+            sources.append(source.id)
+            db.add(CompetitorPriceListItem(
+                price_list_id=source.id, product_id=emit_product.id,
+                name=emit_product.name, distributor_price=price,
+            ))
+        monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "false")
+        recalculate_competitor_percentiles(
+            db=db, price_format_id=pf.id, source_price_list_ids=sources, require_assignment=False,
         )
         _assign_regular_percentile_config(
             db,
@@ -2509,7 +2474,7 @@ def test_unselected_percentile_value_does_not_participate_in_generation():
     pf = _format(db)
     pf.competitor_price_mode = "regular"
     product = _product(db, code="UNSELECTED-PCT", cost=100)
-    _competitor(db, pf, product, "provisor:medservice", Decimal("1904.80"))
+    _competitor(db, pf, product, "provisor:1075", Decimal("1904.80"))
     _stored_regular_percentile(db, product, identity="аманат", competitor="Аманат", percentile=10, value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
 
@@ -2525,7 +2490,7 @@ def test_unselected_percentile_value_does_not_participate_in_generation():
 
     cp = db.query(CalculatedPrice).join(PriceList).filter(PriceList.number == "UNSELECTED-PCT-PL").one()
     assert cp.used_percentile is False
-    assert cp.applied_source_name == "provisor:medservice"
+    assert cp.applied_source_name == "provisor:1075"
     assert float(cp.lowest_competitor_price) == pytest.approx(1904.80)
 
 
@@ -2534,7 +2499,7 @@ def test_selected_percentile_missing_product_value_is_ignored_safely():
     pf = _format(db)
     pf.competitor_price_mode = "regular"
     product = _product(db, code="MISSING-PCT-VALUE", cost=100)
-    _competitor(db, pf, product, "provisor:medservice", Decimal("1904.80"))
+    _competitor(db, pf, product, "provisor:1075", Decimal("1904.80"))
     _assign_regular_percentile_config(db, pf, identity="медсервис", competitor="Медсервис", percentile=30)
     _activate_all_products_for_generation(db)
 
@@ -2550,7 +2515,7 @@ def test_selected_percentile_missing_product_value_is_ignored_safely():
 
     cp = db.query(CalculatedPrice).join(PriceList).filter(PriceList.number == "MISSING-PCT-VALUE-PL").one()
     assert cp.used_percentile is False
-    assert cp.applied_source_name == "provisor:medservice"
+    assert cp.applied_source_name == "provisor:1075"
     assert float(cp.lowest_competitor_price) == pytest.approx(1904.80)
 
 
@@ -2559,7 +2524,7 @@ def test_physical_lower_than_selected_percentile_wins_and_percentile_cell_remain
     pf = _format(db)
     pf.competitor_price_mode = "regular"
     product = _product(db, code="PHYSICAL-BEATS-PCT", cost=100)
-    _competitor(db, pf, product, "provisor:medservice", Decimal("1200.00"))
+    _competitor(db, pf, product, "provisor:1075", Decimal("1200.00"))
     percentile_source = _assign_regular_percentile_config(db, pf, identity="аманат", competitor="Аманат", percentile=10)
     _stored_regular_percentile(db, product, identity="аманат", competitor="Аманат", percentile=10, value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
@@ -2576,7 +2541,7 @@ def test_physical_lower_than_selected_percentile_wins_and_percentile_cell_remain
 
     cp = db.query(CalculatedPrice).join(PriceList).filter(PriceList.number == "PHYSICAL-BEATS-PCT-PL").one()
     assert cp.used_percentile is False
-    assert cp.applied_source_name == "provisor:medservice"
+    assert cp.applied_source_name == "provisor:1075"
     assert float(cp.lowest_competitor_price) == pytest.approx(1200.00)
 
     pl = db.query(PriceList).filter(PriceList.number == "PHYSICAL-BEATS-PCT-PL").one()
@@ -2585,7 +2550,7 @@ def test_physical_lower_than_selected_percentile_wins_and_percentile_cell_remain
     assert prices[product.id][percentile_source]["price"] == pytest.approx(1299.20)
 
 
-def test_selected_percentile_configs_drive_effective_mode_without_updating_stored_mode():
+def test_selected_percentile_configs_drive_effective_mode_without_updating_stored_mode(monkeypatch):
     db = _session()
     pf = _format(db)
     product = _product(db, code="MODE-COMPAT", cost=100)
@@ -2598,7 +2563,7 @@ def test_selected_percentile_configs_drive_effective_mode_without_updating_store
         competitor="Emit International 1106",
         percentile=10,
     )
-    _stored_percentile(db, pf, product, source_key="emit:1106", region="Kazakhstan", competitor="Emit International 1106", percentile=10, value=Decimal("150"))
+    _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("150"))
     _activate_all_products_for_generation(db)
 
     pf.competitor_price_mode = "regular"
@@ -2692,7 +2657,7 @@ def test_workflow_regular_mode_persists_submitted_regular_percentile_and_generat
     assert float(cp.lowest_competitor_price) == pytest.approx(1299.20)
 
 
-def test_workflow_absent_percentile_payload_preserves_existing_emit_and_regular_percentile_configs():
+def test_workflow_absent_percentile_payload_preserves_existing_emit_and_regular_percentile_configs(monkeypatch):
     db = _session()
     pf = _format(db)
     pf.competitor_price_mode = "regular"
@@ -2726,7 +2691,7 @@ def test_workflow_absent_percentile_payload_preserves_existing_emit_and_regular_
             coefficient=1,
         )
     )
-    _stored_percentile(db, pf, product, source_key="emit:1106", region="Kazakhstan", competitor="Emit International 1106", percentile=10, value=Decimal("1299.20"))
+    _build_verified_emit_fixture(db, pf, product, monkeypatch, branch="Kazakhstan", value=Decimal("1299.20"))
     _stored_regular_percentile(db, product, identity="Р°РјР°РЅР°С‚", competitor="РђРјР°РЅР°С‚", percentile=10, value=Decimal("1299.20"))
     _activate_all_products_for_generation(db)
 

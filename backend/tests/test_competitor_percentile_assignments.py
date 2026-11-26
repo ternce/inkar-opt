@@ -290,6 +290,30 @@ def test_percentile_assignment_api_rejects_invalid_price_coefficient(monkeypatch
         assert saved.coefficient == Decimal("1.010000")
 
 
+def _add_emit_offers(db, product, price_list, prices):
+    db.add_all(
+        CompetitorPriceListItem(
+            price_list_id=price_list.id,
+            product_id=product.id,
+            provisor_goods_id=product.provisor_goods_id,
+            name=product.name,
+            distributor_price=price,
+        )
+        for price in prices
+    )
+
+
+def _publish_global_emit_fixture(db, product, price_list):
+    from backend.app.services.competitor_percentiles import recalculate_emit_percentiles_globally
+    from backend.app.models import CompetitorMatchDependencyRevision
+    from backend.app.services.matching_cache.dependencies import PRODUCT_CATALOG
+
+    db.add(CompetitorMatchDependencyRevision(id=1, scope_type=PRODUCT_CATALOG, scope_key="global", revision=1))
+    _add_emit_offers(db, product, price_list, (85, 90, 95, 100, 110, 117, 125, 130, 135, 140, 145))
+    recalculate_emit_percentiles_globally(db=db, source_price_list_ids=[price_list.id])
+    db.commit()
+
+
 def _global_emit_fixture(db):
     canonical = PriceFormat(id=GLOBAL_EMIT_PERCENTILE_STORAGE_PRICE_FORMAT_ID, code="PF4", name="PF4", branch="Aktau")
     target = PriceFormat(id=27, code="PF27", name="PF27", branch="Aktau", competitor_price_mode="percentile", percentile_number=40)
@@ -406,6 +430,7 @@ def _normalized_global_emit_fixture(db, *, saved_source_name: str | None = None)
 def test_global_emit_resolver_reads_pf4_rows_for_assigned_target_without_fanout():
     db = _session()
     _canonical, target, other, product, _price_list = _global_emit_fixture(db)
+    _publish_global_emit_fixture(db, product, _price_list)
 
     assert db.query(CompetitorPricePercentile).filter(CompetitorPricePercentile.price_format_id == target.id).count() == 0
 
@@ -454,24 +479,8 @@ def test_pricing_percentile_cache_targets_requested_products_and_preserves_resul
             coefficient=1.0,
         )
     )
-    db.add(
-        CompetitorPricePercentile(
-            price_format_id=canonical.id,
-            product_id=requested_product.id,
-            competitor_price_list_id=second_price_list.id,
-            source_type="provisor",
-            source_key="emit:1108",
-            branch_name="Emit International 1108",
-            competitor_name="Emit International 1108",
-            percentile_scope="regional",
-            percentile=40,
-            value=105,
-            source_count=3,
-            price_count=3,
-            used_price_count=3,
-            status="Calculated",
-        )
-    )
+    _add_emit_offers(db, requested_product, first_price_list, (110,))
+    _add_emit_offers(db, requested_product, second_price_list, (105,))
 
     unrelated_products = [
         Product(
@@ -487,26 +496,11 @@ def test_pricing_percentile_cache_targets_requested_products_and_preserves_resul
     db.flush()
     missing_product = unrelated_products[0]
     included_product = unrelated_products[1]
-    db.add_all(
-        [
-            CompetitorPricePercentile(
-                price_format_id=canonical.id,
-                product_id=product.id,
-                competitor_price_list_id=first_price_list.id,
-                source_type="provisor",
-                source_key="emit:1106",
-                branch_name="Emit International 1106",
-                competitor_name="Emit International 1106",
-                percentile_scope="regional",
-                percentile=40,
-                value=None if product.id == missing_product.id else 110,
-                source_count=1,
-                price_count=1,
-                used_price_count=1,
-                status="No data" if product.id == missing_product.id else "Calculated",
-            )
-            for product in unrelated_products
-        ]
+    for product in unrelated_products[1:]:
+        _add_emit_offers(db, product, first_price_list, (110,))
+
+    competitor_percentiles_module.recalculate_emit_percentiles_globally(
+        db=db, source_price_list_ids=[first_price_list.id, second_price_list.id],
     )
     db.commit()
 
@@ -516,7 +510,9 @@ def test_pricing_percentile_cache_targets_requested_products_and_preserves_resul
 
     def capture_percentile_select(_conn, _cursor, statement, _parameters, _context, _executemany):
         normalized = statement.lower()
-        if normalized.lstrip().startswith("select") and "from competitor_price_percentiles" in normalized:
+        # Verification hashes the complete publication. Only the projection
+        # query has to restrict the requested product IDs.
+        if normalized.lstrip().startswith("select competitor_price_percentiles.id,") and "source_count" not in normalized:
             statements.append(normalized)
 
     event.listen(db.get_bind(), "before_cursor_execute", capture_percentile_select)
@@ -534,10 +530,10 @@ def test_pricing_percentile_cache_targets_requested_products_and_preserves_resul
     assert len(actual.prices) == 2
     assert set(targeted_cache) == {int(requested_product.id), int(included_product.id)}
     assert len(full_cache) == 1_200
-    assert sum(len(entries) for buckets in full_cache.values() for entries in buckets.values()) == 1_205
-    assert sum(len(entries) for buckets in targeted_cache.values() for entries in buckets.values()) == 7
-    assert statements
-    assert all("product_id in" in statement for statement in statements)
+    assert sum(len(entries) for buckets in full_cache.values() for entries in buckets.values()) == 6_005
+    assert sum(len(entries) for buckets in targeted_cache.values() for entries in buckets.values()) == 15
+    assert any("product_id in" in statement for statement in statements)
+    assert all("product_id in" in statement or "where 0 = 1" in statement for statement in statements)
     assert all("source_count" not in statement and "status" not in statement for statement in statements)
 
 
@@ -552,6 +548,7 @@ def test_global_emit_saved_legacy_source_name_resolves_after_display_normalizati
         40,
     )
     _canonical, target, product, price_list = _normalized_global_emit_fixture(db, saved_source_name=legacy_source_name)
+    _publish_global_emit_fixture(db, product, price_list)
 
     cache = load_percentile_price_cache(db, int(target.id))
     resolved = resolve_percentile_prices_from_cache(cache, int(product.id), percentile_number=40)
@@ -568,6 +565,7 @@ def test_global_emit_saved_normalized_source_name_resolves_after_display_normali
     display = emit_display_name(1106)
     normalized_source_name = _emit_percentile_config_name(27, "emit:1106", display, display, 40)
     _canonical, target, product, _price_list = _normalized_global_emit_fixture(db, saved_source_name=normalized_source_name)
+    _publish_global_emit_fixture(db, product, _price_list)
 
     cache = load_percentile_price_cache(db, int(target.id))
     resolved = resolve_percentile_prices_from_cache(cache, int(product.id), percentile_number=40)
@@ -586,6 +584,7 @@ def test_global_emit_saved_source_name_aliases_do_not_leak_wrong_identity():
         40,
     )
     canonical, target, product, price_list = _normalized_global_emit_fixture(db, saved_source_name=legacy_source_name)
+    _publish_global_emit_fixture(db, product, price_list)
     for source_key, branch, competitor, value in [
         ("emit:1106", "Wrong Branch", display, 777),
         ("emit:1106", display, "Wrong Competitor", 888),
@@ -614,7 +613,7 @@ def test_global_emit_saved_source_name_aliases_do_not_leak_wrong_identity():
     cache = load_percentile_price_cache(db, int(target.id))
     resolved = resolve_percentile_prices_from_cache(cache, int(product.id), percentile_number=40)
 
-    assert [(float(price), source) for price, source in resolved.prices] == [(110.0, legacy_source_name)]
+    assert resolved.prices == []
 
 
 def test_global_emit_resolver_regional_rows_require_branch_and_competitor_with_source_key():
@@ -742,6 +741,7 @@ def test_global_emit_read_models_use_target_pf_ids_and_do_not_leak_unassigned_so
 def test_global_emit_percentile_preparation_counts_pf4_rows_for_target():
     db = _session()
     _canonical, target, _other, _product, _price_list = _global_emit_fixture(db)
+    _publish_global_emit_fixture(db, _product, _price_list)
 
     ready = mark_percentile_preparation_ready_for_catalog(
         db=db,
@@ -752,7 +752,7 @@ def test_global_emit_percentile_preparation_counts_pf4_rows_for_target():
 
     assert ready == 1
     assert status["status"] == "ready"
-    assert status["rowsCount"] == 5
+    assert status["rowsCount"] == 10  # Five regional and five national rows.
 
 
 def _emit_percentile_config_name(pf_id: int, source_key: str, region: str, competitor: str, pct: int = 10) -> str:
@@ -1228,6 +1228,7 @@ def test_ordinary_provisor_refresh_recalculates_global_regular_percentiles():
     for price in (Decimal("80"), Decimal("100"), Decimal("120")):
         db.add(
             CompetitorPriceListItem(
+                name=product.name,
                 price_list_id=selected.id,
                 product_id=product.id,
                 provisor_goods_id=100,
@@ -1237,6 +1238,7 @@ def test_ordinary_provisor_refresh_recalculates_global_regular_percentiles():
         )
     db.add(
         CompetitorPriceListItem(
+            name=product.name,
             price_list_id=other.id,
             product_id=product.id,
             provisor_goods_id=100,
@@ -1290,8 +1292,20 @@ def test_regular_aliases_rebuild_from_union_and_delete_obsolete_rows():
     product = _product(db)
     actau = _price_list(db, pf, source_key="amanat:aktau", branch="Aktau", competitor="Аманат (Актау)")
     astana = _price_list(db, pf, source_key="amanat:astana", branch="Astana", competitor="Аманат (Астана)")
-    db.add(CompetitorPriceListItem(price_list_id=actau.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=astana.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=actau.id,
+        product_id=product.id,
+        distributor_price=Decimal("100"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=astana.id,
+        product_id=product.id,
+        distributor_price=Decimal("200"),
+    ))
     db.add(
         RegularCompetitorPricePercentile(
             competitor_identity="аманат(актау)",
@@ -1324,9 +1338,27 @@ def test_regular_rows_prefer_api_identity_over_stale_source_key():
     ak_product = _product(db, code="AK-1", goods_id=301)
     med = _price_list(db, pf, source_key="med:almaty", competitor="Медсервис (Алматы)")
     akniet = _price_list(db, pf, source_key="ak:aktau", competitor="Ак-Ниет (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_1.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_2.id, distributor_price=Decimal("200")))
-    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, distributor_price=Decimal("1")))
+    db.add(CompetitorPriceListItem(
+        name=med_product_1.name,
+        provisor_goods_id=med_product_1.provisor_goods_id,
+        price_list_id=med.id,
+        product_id=med_product_1.id,
+        distributor_price=Decimal("100"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=med_product_2.name,
+        provisor_goods_id=med_product_2.provisor_goods_id,
+        price_list_id=med.id,
+        product_id=med_product_2.id,
+        distributor_price=Decimal("200"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=ak_product.name,
+        provisor_goods_id=ak_product.provisor_goods_id,
+        price_list_id=akniet.id,
+        product_id=ak_product.id,
+        distributor_price=Decimal("1"),
+    ))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[med.id, akniet.id])
     db.commit()
@@ -1354,8 +1386,20 @@ def test_regular_rows_prefer_competitor_over_stale_legacy_source_key():
     ak_product = _product(db, code="AK-ONLY", goods_id=402)
     med = _price_list(db, pf, source_key="med:astana", competitor="Медсервис (Астана)")
     akniet = _price_list(db, pf, source_key="ak:aktau", competitor="Ак-Ниет (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, distributor_price=Decimal("1")))
+    db.add(CompetitorPriceListItem(
+        name=med_product.name,
+        provisor_goods_id=med_product.provisor_goods_id,
+        price_list_id=med.id,
+        product_id=med_product.id,
+        distributor_price=Decimal("100"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=ak_product.name,
+        provisor_goods_id=ak_product.provisor_goods_id,
+        price_list_id=akniet.id,
+        product_id=ak_product.id,
+        distributor_price=Decimal("1"),
+    ))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[med.id, akniet.id])
     db.commit()
@@ -1430,7 +1474,13 @@ def test_regular_rebuild_deletes_actual_old_alias_identity_and_whitespace_varian
     pf = _format(db, code="DELALIAS")
     product = _product(db)
     med = _price_list(db, pf, source_key="med:kokshetau", competitor="Медсервис (Кокшетау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=product.id, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=med.id,
+        product_id=product.id,
+        distributor_price=Decimal("100"),
+    ))
     db.add(
         RegularCompetitorPricePercentile(
             competitor_identity="медсервис (кокшетау)",
@@ -1492,6 +1542,7 @@ def test_regular_competitor_percentiles_are_global_across_regions_and_lists():
         lists.append(price_list)
         db.add(
             CompetitorPriceListItem(
+                name=product.name, provisor_goods_id=product.provisor_goods_id,
                 price_list_id=price_list.id,
                 product_id=product.id,
                 distributor_price=price,
@@ -1499,13 +1550,43 @@ def test_regular_competitor_percentiles_are_global_across_regions_and_lists():
         )
     inactive = _price_list(db, pf_a, source_key="atamiras:inactive", branch="Inactive", competitor="Атамирас")
     inactive.last_refresh_status = "failed"
-    db.add(CompetitorPriceListItem(price_list_id=inactive.id, product_id=product.id, distributor_price=Decimal("1")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, distributor_price=Decimal("0")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, distributor_price=Decimal("-5")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=inactive.id,
+        product_id=product.id,
+        distributor_price=Decimal("1"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=lists[0].id,
+        product_id=product.id,
+        distributor_price=Decimal("0"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=lists[0].id,
+        product_id=product.id,
+        distributor_price=Decimal("-5"),
+    ))
     db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=None, distributor_price=Decimal("777")))
     other_competitor = _price_list(db, pf_a, source_key="other:1", competitor="Other")
-    db.add(CompetitorPriceListItem(price_list_id=other_competitor.id, product_id=product.id, distributor_price=Decimal("10")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=other_product.id, distributor_price=Decimal("50")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=other_competitor.id,
+        product_id=product.id,
+        distributor_price=Decimal("10"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=other_product.name,
+        provisor_goods_id=other_product.provisor_goods_id,
+        price_list_id=lists[0].id,
+        product_id=other_product.id,
+        distributor_price=Decimal("50"),
+    ))
     db.commit()
 
     summary = recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[lists[0].id])
@@ -1550,6 +1631,7 @@ def test_stofarm_average_price_percentiles_are_one_global_family_across_regional
     for price_list, price in zip(lists, [100, 200, 300], strict=True):
         db.add(
             CompetitorPriceListItem(
+                name=product.name,
                 price_list_id=price_list.id,
                 product_id=product.id,
                 provisor_goods_id=777,
@@ -1618,8 +1700,20 @@ def test_regular_percentile_calculation_does_not_require_price_format_assignment
     product = _product(db)
     first = _price_list(db, pf, source_key="amanat:1", competitor="Amanat")
     second = _price_list(db, pf, source_key="amanat:2", competitor="Amanat")
-    db.add(CompetitorPriceListItem(price_list_id=first.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=second.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=first.id,
+        product_id=product.id,
+        distributor_price=Decimal("100"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=second.id,
+        product_id=product.id,
+        distributor_price=Decimal("200"),
+    ))
     db.commit()
 
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[first.id])
@@ -1644,7 +1738,13 @@ def test_two_price_formats_read_same_regular_global_dataset_at_different_percent
     _assign(db, pf_a, price_list)
     _assign(db, pf_b, price_list)
     for price in (Decimal("100"), Decimal("200"), Decimal("300")):
-        db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=price))
+        db.add(CompetitorPriceListItem(
+            name=product.name,
+            provisor_goods_id=product.provisor_goods_id,
+            price_list_id=price_list.id,
+            product_id=product.id,
+            distributor_price=price,
+        ))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[price_list.id])
     db.flush()
@@ -1718,8 +1818,20 @@ def test_old_regular_alias_percentile_config_reads_canonical_global_dataset():
     pf = _format(db, code="OLDCFG")
     product = _product(db)
     price_list = _price_list(db, pf, source_key="amanat:aktau", competitor="Аманат (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=price_list.id,
+        product_id=product.id,
+        distributor_price=Decimal("100"),
+    ))
+    db.add(CompetitorPriceListItem(
+        name=product.name,
+        provisor_goods_id=product.provisor_goods_id,
+        price_list_id=price_list.id,
+        product_id=product.id,
+        distributor_price=Decimal("200"),
+    ))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[price_list.id])
     db.flush()
@@ -2063,6 +2175,7 @@ def test_competitor_percentile_rows_survive_reload_only_for_active_matching_assi
     for price in (Decimal("80"), Decimal("100"), Decimal("120")):
         db.add(
             CompetitorPriceListItem(
+                name=product.name,
                 price_list_id=price_list.id,
                 product_id=product.id,
                 provisor_goods_id=100,
@@ -2633,6 +2746,7 @@ def test_emit_assignment_post_reuses_pf4_and_is_ready_without_target_rows(monkey
     Session = _session_factory_static()
     with Session() as db:
         canonical, target, _other, product, price_list = _global_emit_fixture(db)
+        _publish_global_emit_fixture(db, product, price_list)
         assignment = db.execute(select(PriceFormatCompetitorAssignment).where(
             PriceFormatCompetitorAssignment.price_format_id == target.id
         )).scalars().one()
@@ -2674,6 +2788,7 @@ def test_emit_assignment_post_reuses_pf4_and_is_ready_without_target_rows(monkey
 def test_many_emit_assignments_reuse_pf4_without_jobs_or_target_writes(monkeypatch):
     db = _session()
     canonical, target, _other, _product, price_list = _global_emit_fixture(db)
+    _publish_global_emit_fixture(db, _product, price_list)
     targets = [target]
     for index in range(5):
         pf = PriceFormat(code=f"REUSE-{index}", name=f"REUSE-{index}", branch="Aktau", competitor_price_mode="percentile")
@@ -2697,6 +2812,7 @@ def test_many_emit_assignments_reuse_pf4_without_jobs_or_target_writes(monkeypat
 def test_legacy_target_emit_rows_do_not_override_canonical_or_get_rebuilt(monkeypatch):
     db = _session()
     _canonical, target, _other, product, price_list = _global_emit_fixture(db)
+    _publish_global_emit_fixture(db, product, price_list)
     db.add(CompetitorPricePercentile(
         price_format_id=target.id, product_id=product.id, competitor_price_list_id=price_list.id,
         source_type="emit", source_key="emit:1106", branch_name="Emit International 1106",
@@ -2744,6 +2860,7 @@ def test_refresh_path_skips_target_emit_but_keeps_pf4_calculation(monkeypatch):
 def test_emit_reuse_requires_canonical_coverage_for_every_assigned_group(monkeypatch):
     db = _session()
     _canonical, target, _other, _product, _existing_price_list = _global_emit_fixture(db)
+    _publish_global_emit_fixture(db, _product, _existing_price_list)
     missing = _price_list(db, target, source_key="emit:1108", branch="Other branch", competitor="Other Emit", external_price_list_id="1108")
     missing.source_type = "emit"
     _assign(db, target, missing, percentile_mode=MULTI_PRICE_PERCENTILE_MODE)
@@ -2763,6 +2880,7 @@ def test_mixed_preparation_calculates_local_source_but_skips_emit(monkeypatch):
     monkeypatch.setattr("backend.app.services.percentile_preparation.SessionLocal", Session)
     with Session() as db:
         _canonical, target, _other, product, _emit = _global_emit_fixture(db)
+        _publish_global_emit_fixture(db, product, _emit)
         local = _price_list(db, target, source_key="account:7:plk:local", competitor="Local")
         _assign(db, target, local, percentile_mode=MULTI_PRICE_PERCENTILE_MODE)
         db.add(CompetitorPriceListItem(
@@ -2794,6 +2912,7 @@ def test_old_queued_emit_preparation_job_cannot_write_target_rows(monkeypatch):
     monkeypatch.setattr("backend.app.services.percentile_preparation.SessionLocal", Session)
     with Session() as db:
         _canonical, target, _other, _product, _emit = _global_emit_fixture(db)
+        _publish_global_emit_fixture(db, _product, _emit)
         job = Job(id="old-emit-preparation", type=JOB_TYPE, status="pending", price_format_id=target.id,
                   format_code=target.code, result_json="{}", logs="[]")
         db.add(job)
