@@ -99,6 +99,7 @@ from .models import (
 from .schemas import (
     CalculatePricesRequest,
     CalculatePricesResponse,
+    CreateProductRequest,
     CreateUniversalListRequest,
     CreateUniversalListResponse,
     UploadExcelResponse,
@@ -115,6 +116,9 @@ from .services.pricing import (
     normalize_list_type,
     reference_branch_id_for_price_format,
     require_emit_pricing_ready,
+    emit_pricing_readiness,
+    load_percentile_price_cache,
+    required_emit_inputs,
 )
 from .services.provisor import (
     ProvisorAuthError,
@@ -157,7 +161,9 @@ from .services.competitor_assignments import (
 )
 from .services.competitor_coefficients import effective_price_coefficient, validate_price_coefficient
 from .services.provisor_identity import assign_primary_goods_id
-from .services.matching_cache.lifecycle import matching_cache_status
+from .services.matching_cache.config import matching_cache_worker_enabled
+from .services.matching_cache.dependency_tracking import assert_database_dependency_tracking
+from .services.matching_cache.lifecycle import matching_cache_status, reconcile_matching_cache_lifecycle
 from .services.manual_matching_assignments import (
     complete_manual_matching_task,
     configured_worker_ids,
@@ -8113,6 +8119,45 @@ def search_products_for_mapping(
     return find_products_for_mapping(db=db, q=q, limit=limit)
 
 
+@app.post("/api/products", status_code=201)
+def create_product(
+    payload: CreateProductRequest,
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(require_admin_access),
+):
+    raw_sku = payload.sku.strip()
+    name = payload.name.strip()
+    if not (1 <= len(raw_sku) <= 18 and raw_sku.isascii() and raw_sku.isdecimal()):
+        raise HTTPException(status_code=422, detail="SKU должен содержать от 1 до 18 цифр")
+    if not name or "\x00" in name:
+        raise HTTPException(status_code=422, detail="Укажите корректное наименование товара")
+
+    sku = normalize_sku(raw_sku)
+    duplicate = "Товар с таким SKU уже существует"
+    # Legacy codes can be stored in a different form but still map to the same SAP material.
+    with db.scalars(select(Product.code).execution_options(yield_per=1000)) as codes:
+        if any(normalize_sku(code) == sku for code in codes):
+            raise HTTPException(status_code=409, detail=duplicate)
+
+    product = Product(code=sku, name=name, cost=0)
+    try:
+        db.info["track_manual_catalog_insert"] = True
+        db.add(product)
+        db.flush()
+        result = {"productId": product.id, "sku": product.code, "name": product.name}
+        db.commit()
+    except IntegrityError as exc:
+        _raise_conflict_for_integrity_error(db, exc, duplicate)
+    finally:
+        db.info.pop("track_manual_catalog_insert", None)
+
+    logger.info(
+        "[CATALOG_PRODUCT_CREATED] product_id=%s sku=%s user_id=%s",
+        result["productId"], result["sku"], current_user.id,
+    )
+    return result
+
+
 @app.get("/api/vidman/review")
 def get_vidman_review_queue(
     tier: str | None = Query(None),
@@ -8402,6 +8447,89 @@ def get_admin_matching_cache_status(
     current_user: AppUser = Depends(require_admin_access),
 ):
     return matching_cache_status(db=db)
+
+
+@app.get("/api/admin/products/{product_id}/matching-status")
+def get_catalog_product_matching_status(
+    product_id: int,
+    price_format_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(require_admin_access),
+):
+    if db.get(Product, product_id) is None:
+        raise HTTPException(status_code=404, detail="Товар не найден")
+    if price_format_id is None:
+        return {"formats": [
+            {"id": row.id, "code": row.code, "name": row.name}
+            for row in db.scalars(select(PriceFormat).order_by(PriceFormat.code))
+        ]}
+    price_format = db.get(PriceFormat, price_format_id)
+    if price_format is None:
+        raise HTTPException(status_code=404, detail="Формат прайса не найден")
+
+    formats = matching_cache_status(db=db, price_format_id=price_format_id)["formats"]
+    cache = formats[0] if formats else None
+    requirements = required_emit_inputs(db, price_format)
+    observations = load_percentile_price_cache(
+        db, price_format_id, product_ids=None if requirements else [product_id],
+    )
+    emit = emit_pricing_readiness(db, price_format, requirements=requirements, price_cache=observations)
+    has_saved_physical = db.scalar(select(CompetitorPrice.id).where(
+        CompetitorPrice.price_format_id == price_format_id,
+        CompetitorPrice.product_id == product_id,
+        CompetitorPrice.source_price > 0,
+    ).limit(1)) is not None
+    return {
+        "matchingCache": cache,
+        "canRequestRecovery": bool(cache and matching_cache_worker_enabled() and db.get_bind().dialect.name == "postgresql"),
+        "hasSavedPhysicalObservation": has_saved_physical,
+        "percentileObservationSources": sorted({
+            entry[1] for entries in observations.get(product_id, {}).values() for entry in entries
+        }),
+        "emitReadiness": emit,
+    }
+
+
+@app.get("/api/admin/products/by-sku/{sku}/matching-status")
+def get_catalog_product_matching_status_by_sku(
+    sku: str,
+    price_format_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(require_admin_access),
+):
+    normalized = normalize_sku(sku)
+    product_id = db.scalar(select(Product.id).where(Product.code == normalized)) if normalized else None
+    if normalized and product_id is None:
+        with db.execute(select(Product.id, Product.code).execution_options(yield_per=1000)) as products:
+            for candidate_id, code in products:
+                if normalize_sku(code) == normalized:
+                    if product_id is not None:
+                        raise HTTPException(status_code=409, detail="Multiple products match the SKU")
+                    product_id = candidate_id
+    if product_id is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return get_catalog_product_matching_status(product_id, price_format_id, db, current_user)
+
+
+@app.post("/api/admin/matching-cache/price-formats/{price_format_id}/recover", status_code=202)
+def request_matching_cache_recovery(
+    price_format_id: int,
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(require_admin_access),
+):
+    if db.get(PriceFormat, price_format_id) is None:
+        raise HTTPException(status_code=404, detail="Формат прайса не найден")
+    if not matching_cache_worker_enabled():
+        raise HTTPException(status_code=409, detail="Обработчик кеша сопоставлений отключён")
+    try:
+        assert_database_dependency_tracking(db)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    result = reconcile_matching_cache_lifecycle(db=db, price_format_id=price_format_id)
+    if not result.eligible_sources:
+        raise HTTPException(status_code=409, detail="У формата нет выбранных физических источников")
+    db.commit()
+    return result.as_dict()
 
 
 @app.post("/api/admin/sap-provisor/source/import")

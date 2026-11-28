@@ -15,7 +15,7 @@ from ...models import (
     PriceFormatCompetitorMaterialization,
     PricingWorkflowRun,
 )
-from ..competitor_assignments import get_all_assigned_competitor_price_lists
+from ..competitor_assignments import get_all_assigned_competitor_price_lists, get_assigned_competitor_price_lists
 from ..competitor_source_config import (
     MULTI_PRICE_PERCENTILE_MODE,
     effective_percentile_mode,
@@ -47,6 +47,7 @@ class LifecycleResult:
     already_ready: int = 0
     conflicts: int = 0
     errors: tuple[str, ...] = ()
+    exhausted: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -63,16 +64,21 @@ def eligible_source_ids(*, db: Session) -> tuple[int, ...]:
     }))
 
 
-def reconcile_matching_cache_lifecycle(*, db: Session) -> LifecycleResult:
+def reconcile_matching_cache_lifecycle(*, db: Session, price_format_id: int | None = None) -> LifecycleResult:
     """Idempotently prepare current artifacts; caller owns the transaction.
 
-    This runs only in the dedicated worker. Source capture and expensive shadow
-    matching never execute in an HTTP request.
+    A scoped operator request only queues from existing published lineage.
+    Source capture and shadow matching run in the dedicated worker.
     """
 
-    source_ids = eligible_source_ids(db=db)
+    source_ids = eligible_source_ids(db=db) if price_format_id is None else tuple(sorted({
+        int(item.price_list.id)
+        for item in get_assigned_competitor_price_lists(db=db, price_format_id=price_format_id)
+        if effective_percentile_mode(item.price_list, item.assignment.percentile_mode) != MULTI_PRICE_PERCENTILE_MODE
+    }))
     captured = snapshots_created = jobs_created = already_ready = conflicts = 0
     errors: list[str] = []
+    exhausted: list[str] = []
     for source_id in source_ids:
         try:
             version = db.scalar(
@@ -100,6 +106,9 @@ def reconcile_matching_cache_lifecycle(*, db: Session) -> LifecycleResult:
                 or publication.fingerprint_format_version
                 != FINGERPRINT_FORMAT_VERSION
             ):
+                if price_format_id is not None:
+                    errors.append(f"source {source_id}: current published source lineage required")
+                    continue
                 outcome = capture_and_publish_legacy_source_version(
                     db=db,
                     competitor_price_list_id=source_id,
@@ -119,6 +128,8 @@ def reconcile_matching_cache_lifecycle(*, db: Session) -> LifecycleResult:
             for context in resolve_matching_contexts(
                 db=db, competitor_price_list_id=source_id
             ):
+                if price_format_id is not None and price_format_id not in context.price_format_ids:
+                    continue
                 vector, _ = build_source_dependency_vector(
                     db=db,
                     competitor_price_list_id=source_id,
@@ -144,6 +155,8 @@ def reconcile_matching_cache_lifecycle(*, db: Session) -> LifecycleResult:
                 elif job.status == "failed" and int(job.attempt_count) < int(job.max_attempts):
                     job.status = "pending"
                     job.error = ""
+                elif job.status == "failed":
+                    exhausted.append(f"source {source_id}: matching job {job.id} exhausted its retries")
         except MatchingContextConflict as exc:
             conflicts += 1
             errors.append(f"source {source_id}: {exc}")
@@ -161,14 +174,19 @@ def reconcile_matching_cache_lifecycle(*, db: Session) -> LifecycleResult:
         already_ready=already_ready,
         conflicts=conflicts,
         errors=tuple(errors),
+        exhausted=tuple(exhausted),
     )
 
 
-def matching_cache_status(*, db: Session) -> dict:
+def matching_cache_status(*, db: Session, price_format_id: int | None = None) -> dict:
     """Concise, read-only readiness for operators and admin APIs."""
 
     formats: dict[int, dict] = {}
-    for assigned in get_all_assigned_competitor_price_lists(db=db):
+    assignments = (
+        get_all_assigned_competitor_price_lists(db=db) if price_format_id is None
+        else get_assigned_competitor_price_lists(db=db, price_format_id=price_format_id)
+    )
+    for assigned in assignments:
         if effective_percentile_mode(
             assigned.price_list, assigned.assignment.percentile_mode
         ) == MULTI_PRICE_PERCENTILE_MODE:
@@ -202,7 +220,7 @@ def matching_cache_status(*, db: Session) -> dict:
                 ).order_by(CompetitorMatchSnapshot.id.desc()).limit(1))
                 pending_jobs = int(db.query(CompetitorMatchJob).filter(
                     CompetitorMatchJob.source_version_id == int(version.id),
-                    CompetitorMatchJob.matching_context_key == context.context_key,
+                    CompetitorMatchJob.dependency_fingerprint == vector.fingerprint,
                     CompetitorMatchJob.status.in_(("pending", "running")),
                 ).count())
                 source_status.update({

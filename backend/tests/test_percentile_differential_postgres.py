@@ -26,6 +26,7 @@ from backend.app.services.competitor_percentiles import (
     recalculate_competitor_percentiles,
     recalculate_regular_competitor_percentiles,
 )
+from backend.app.services.pricing_workflow.locks import PricingWorkflowConflict
 
 
 def _postgres_url() -> str:
@@ -86,6 +87,17 @@ def _business_rows(db: Session):
             )
         )
     ]
+
+
+def test_regular_publication_conflict_can_be_retried(pg_engine):
+    with Session(pg_engine) as first, Session(pg_engine) as second:
+        recalculate_regular_competitor_percentiles(db=first, competitor_identities={"fixture"})
+        with pytest.raises(PricingWorkflowConflict, match="regular_percentile_publication"):
+            recalculate_regular_competitor_percentiles(db=second, competitor_identities={"fixture"})
+        second.rollback()
+        first.commit()
+        recalculate_regular_competitor_percentiles(db=second, competitor_identities={"fixture"})
+        second.commit()
 
 
 def test_emit_percentile_differential_is_noop_exact_and_transactional(pg_engine, monkeypatch):

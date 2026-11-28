@@ -5202,6 +5202,8 @@ def rebuild_competitor_prices_for_selected(
     # Legacy fallback starts only after cache resolution has established that
     # the required artifact is safely absent.  From here onward the original
     # matching and Provisor synchronization path is unchanged.
+    from .competitor_percentiles import refresh_regular_percentiles_for_sources
+
     _sync_provisor_reference_mapping_from_items(db, price_list_ids=[int(row.id) for row in selected])
     index_started_at = time.perf_counter()
     product_indexes = _product_indexes(db)
@@ -5229,6 +5231,8 @@ def rebuild_competitor_prices_for_selected(
         rematch_ms[src] = round((rematch_finished_at - rematch_started_at) * 1000, 2)
         if commit_between_lists:
             commit_started_at = time.perf_counter()
+            db.flush()
+            refresh_regular_percentiles_for_sources(db=db, source_ids=[int(price_list.id)])
             db.commit()
             commit_duration_ms += (time.perf_counter() - commit_started_at) * 1000
             _timing(f"{operation}:{src}", "flush/commit", commit_started_at)
@@ -5299,6 +5303,12 @@ def rebuild_competitor_prices_for_selected(
     if new_rows:
         db.bulk_save_objects(new_rows)
         db.flush()
+    if not commit_between_lists:
+        # Publish canonical pools with the raw matches that feed them.
+        db.flush()
+        summary["_regularPercentiles"] = refresh_regular_percentiles_for_sources(
+            db=db, source_ids=[int(price_list.id) for price_list in selected]
+        )
     insert_finished_at = time.perf_counter()
     stage_timings.append(
         {

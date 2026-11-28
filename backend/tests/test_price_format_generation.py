@@ -42,7 +42,7 @@ from backend.app.services.price_formats import (
     allocate_price_format_code,
     seed_default_sap_branch_mappings,
 )
-from backend.app.services.sap_export import build_sap_rows
+from backend.app.services.sap_export import ResolvedSapVersion, build_sap_rows
 
 
 IPL = "\u0418\u041f\u041b"
@@ -590,13 +590,18 @@ def test_sap_rows_use_price_format_code():
     pf = PriceFormat(code="ИПЛ_1001_001", name="Display name", branch="Алматы")
     session.add(pf)
     session.flush()
-    resolved = type("Resolved", (), {"price_format": pf, "price_list": type("PriceListRef", (), {"id": 1, "number": "PL-1"})()})()
+    price_list = PriceList(
+        price_format_id=pf.id,
+        number="PL-1",
+        run_reference_versions_json='{"generationReconciliation":{"products_with_cost":1}}',
+    )
     product = Product(code="000000000000001234", name="Product", cost=100)
-    session.add(product)
+    session.add_all([price_list, product])
     session.flush()
-    session.add(CalculatedPrice(price_list_id=1, product_id=product.id, cost=100, base_price=100, final_price=123, applied_reason="", zone=""))
+    session.add(CalculatedPrice(price_list_id=price_list.id, product_id=product.id, cost=100, base_price=100, final_price=123, applied_reason="", zone=""))
     session.commit()
 
+    resolved = ResolvedSapVersion(pf, price_list, PricingWorkflowRun(price_format_id=pf.id))
     rows = build_sap_rows(session, [resolved])
 
     assert rows[0]["category"] == "ИПЛ_1001_001"

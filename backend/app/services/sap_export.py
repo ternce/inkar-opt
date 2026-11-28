@@ -3,7 +3,8 @@ from __future__ import annotations
 import io
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+import json
 from typing import Iterable
 
 from openpyxl import Workbook
@@ -340,20 +341,58 @@ def _money(value: object) -> Decimal:
     return Decimal(str(value))
 
 
+def _positive_money(value: object) -> bool:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return False
+    return amount.is_finite() and amount > 0
+
+
+def _has_branch_cost_evidence(price_list: PriceList) -> bool:
+    try:
+        versions = json.loads(price_list.run_reference_versions_json or "{}")
+        reconciliation = versions.get("generationReconciliation")
+        return type(reconciliation.get("products_with_cost")) is int and reconciliation["products_with_cost"] > 0
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def build_sap_rows(db: Session, resolved_versions: list[ResolvedSapVersion]) -> list[dict]:
     if not resolved_versions:
         raise SapExportError("no selected formats")
     _validate_resolved_price_lists_have_rows(db, resolved_versions)
     by_price_list_id = {int(item.price_list.id): item for item in resolved_versions}
     format_order = {int(item.price_format.id): index for index, item in enumerate(resolved_versions)}
+    proven_cost_lists = {
+        key for key, resolved in by_price_list_id.items() if _has_branch_cost_evidence(resolved.price_list)
+    }
     rows = db.execute(
         select(CalculatedPrice, Product)
-        .join(Product, Product.id == CalculatedPrice.product_id)
+        .outerjoin(Product, Product.id == CalculatedPrice.product_id)
         .where(CalculatedPrice.price_list_id.in_(list(by_price_list_id)))
+        .order_by(CalculatedPrice.price_list_id, CalculatedPrice.product_id)
     ).all()
     out: list[dict] = []
+    invalid: list[str] = []
     for cp, product in rows:
         resolved = by_price_list_id[int(cp.price_list_id)]
+        reasons = []
+        if not product or not str(product.code or "").strip():
+            reasons.append("Product.code is missing")
+        reason = str(cp.applied_reason or "").strip().casefold()
+        if reason == "missing_cost" or reason.startswith("нет себестоимости"):
+            reasons.append("missing_cost")
+        if not _positive_money(cp.cost):
+            reasons.append("missing, nonpositive or nonfinite saved branch cost")
+        elif int(cp.price_list_id) not in proven_cost_lists:
+            reasons.append("branch cost provenance unavailable; regenerate the price list")
+        if not _positive_money(cp.final_price):
+            reasons.append("missing, nonpositive or nonfinite selling price")
+        if reasons:
+            sku = product.code if product and product.code else f"product_id={cp.product_id}"
+            invalid.append(f"- {resolved.price_list.number} / SKU {sku}: {', '.join(reasons)}")
+            continue
         material = _material_number(product.code)
         out.append(
             {
@@ -365,6 +404,9 @@ def build_sap_rows(db: Session, resolved_versions: list[ResolvedSapVersion]) -> 
                 "format_order": format_order[int(resolved.price_format.id)],
             }
         )
+
+    if invalid:
+        raise SapExportError("SAP file was not generated. Invalid calculated rows:\n" + "\n".join(invalid))
 
     def sort_key(row: dict) -> tuple:
         material = str(row["material"])

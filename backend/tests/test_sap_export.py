@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -93,6 +94,7 @@ def _version(
 
 
 def _price(db, price_list: PriceList, product: Product, final_price: Decimal | str | int) -> CalculatedPrice:
+    price_list.run_reference_versions_json = json.dumps({"generationReconciliation": {"products_with_cost": 1}})
     row = CalculatedPrice(
         price_list_id=price_list.id,
         product_id=product.id,
@@ -105,6 +107,37 @@ def _price(db, price_list: PriceList, product: Product, final_price: Decimal | s
     db.add(row)
     db.flush()
     return row
+
+
+@pytest.mark.parametrize("selling,cost,reason,evidence,expected", [
+    (0, 100, "", True, "selling price"),
+    (float("inf"), 100, "", True, "selling price"),
+    (130, 100, "missing_cost", True, "missing_cost"),
+    (130, 0, "", True, "saved branch cost"),
+    (130, 100, "", False, "branch cost provenance"),
+    (130, 100, "", True, None),
+    (90, 100, "memorandum_cap", True, None),
+])
+def test_sap_export_validates_every_calculated_row(db, selling, cost, reason, evidence, expected):
+    pf = _format(db, "SAFE", "1")
+    _, price_list = _version(db, pf, "1")
+    _price(db, price_list, _product(db, "100"), 150)
+    product = _product(db, "200")
+    row = _price(db, price_list, product, selling)
+    row.cost = cost
+    row.applied_reason = reason
+    if not evidence:
+        price_list.run_reference_versions_json = "{}"
+    db.flush()
+    selected = resolve_latest_successful_versions(
+        db, user=_admin(), branch_id="Алматы", activation_date=ACTIVATION_DATE, price_format_ids=[pf.id],
+    )
+    if expected:
+        with pytest.raises(SapExportError, match=rf"SKU 200: .*{expected}"):
+            build_sap_rows(db, selected)
+    else:
+        assert [item["price"] for item in build_sap_rows(db, selected)] == [150, selling]
+    assert db.get(CalculatedPrice, row.id).final_price == selling
 
 
 def _four_format_fixture(db, *, products_count: int = 2):

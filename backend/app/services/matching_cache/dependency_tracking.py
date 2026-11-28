@@ -201,7 +201,7 @@ def _scopes_for(obj: object) -> set[str]:
 
 
 def _collect_dependency_changes(session: Session, _flush_context, _instances) -> None:
-    if not matching_cache_dual_write_enabled():
+    if not (matching_cache_dual_write_enabled() or session.info.get("track_manual_catalog_insert")):
         return
     scopes = set(session.info.get(_SCOPES_KEY, set()))
     for obj in set(session.new).union(session.dirty).union(session.deleted):
@@ -220,17 +220,32 @@ def _publish_dependency_changes(session: Session, _flush_context) -> None:
         trigger_function = connection.scalar(
             text("SELECT to_regprocedure('matching_cache_bump_dependency(text)')")
         )
-        if trigger_function is not None:
+        if trigger_function is not None and (
+            not session.info.get("track_manual_catalog_insert")
+            or connection.scalar(text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = 'products'::regclass
+                      AND tgname = 'trg_match_cache_products'
+                      AND tgenabled IN ('O', 'A')
+                )
+            """))
+        ):
             # Phase 2B.3 database triggers already invalidated this transaction
             # and also cover Core SQL, raw SQL and out-of-process writers.
             return
+    # SQLite's existing BIGINT primary key is not a rowid alias. The owning
+    # flush already holds the SQLite write transaction when allocating an ID.
+    sqlite = connection.dialect.name == "sqlite"
+    id_column = "id, " if sqlite else ""
+    id_value = "(SELECT coalesce(max(id), 0) + 1 FROM competitor_match_dependency_revisions), " if sqlite else ""
     for scope in sorted(scopes):
         connection.execute(
             text(
-                """
+                f"""
                 INSERT INTO competitor_match_dependency_revisions
-                    (scope_type, scope_key, revision, fingerprint, metadata_json, created_at, updated_at)
-                VALUES (:scope, 'global', 1, '', '{}', :now, :now)
+                    ({id_column}scope_type, scope_key, revision, fingerprint, metadata_json, created_at, updated_at)
+                VALUES ({id_value}:scope, 'global', 1, '', '{{}}', :now, :now)
                 ON CONFLICT (scope_type, scope_key) DO UPDATE
                 SET revision = competitor_match_dependency_revisions.revision + 1,
                     updated_at = EXCLUDED.updated_at

@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from backend.app.db import Base
+from backend.tests.test_matching_cache_dependency_triggers_postgres import trigger_engine
 from backend.app.models import (
     CompetitorMatchDependencyRevision,
     CompetitorMatchJob,
@@ -2089,6 +2090,49 @@ def _cache_materialization_fixture(pg_engine, monkeypatch, *, label: str, provis
             "source_version_id": int(capture.version_id),
             "snapshot_id": int(snapshot.id),
         }
+
+
+def test_scoped_recovery_deduplicates_and_replaces_stale_v10(trigger_engine, monkeypatch):
+    from backend.app.main import create_product, request_matching_cache_recovery
+    from backend.app.models import AppUser
+    from backend.app.schemas import CreateProductRequest
+
+    pg_engine = trigger_engine
+    fixture = _cache_materialization_fixture(pg_engine, monkeypatch, label="manual-catalog-recovery")
+    format_id = fixture["price_format_id"]
+    monkeypatch.setenv("MATCH_CACHE_WORKER_ENABLED", "true")
+    monkeypatch.setenv("MATCH_CACHE_READ", "true")
+    monkeypatch.setenv("MATCH_CACHE_READ_MODE", "required")
+    admin = AppUser(id=1, role="admin")
+    with Session(pg_engine) as db:
+        scope = select(CompetitorMatchDependencyRevision.revision).where(
+            CompetitorMatchDependencyRevision.scope_type == PRODUCT_CATALOG,
+            CompetitorMatchDependencyRevision.scope_key == "global",
+        )
+        before = db.scalar(scope)
+        sku = str(100000000000000000 + uuid.uuid4().int % (10**17))
+        create_product(CreateProductRequest(sku=sku, name="New catalog fixture"), db, admin)
+        assert db.scalar(scope) == before + 1
+        with pytest.raises(MatchingCacheConflict, match="dependency revision mismatch"):
+            rebuild_competitor_prices_for_selected(db=db, price_format_id=format_id)
+        db.rollback()
+
+    def enqueue(_):
+        with Session(pg_engine) as db:
+            return request_matching_cache_recovery(format_id, db, admin)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(enqueue, range(2)))
+    assert sum(result["jobs_created"] for result in results) == 1
+    assert all(result["eligible_sources"] == 1 and not result["errors"] for result in results)
+    assert matching_cache_worker_service.run_one_matching_job(
+        session_factory=lambda: Session(pg_engine), worker_id="catalog-recovery-fixture",
+    ) == "succeeded"
+    with Session(pg_engine) as db:
+        summary = rebuild_competitor_prices_for_selected(db=db, price_format_id=format_id)
+        assert summary["_matchingCache"]["hit"] is True
+        assert fixture["snapshot_id"] not in summary["_matchingCache"]["matchingSnapshotIds"]
+        assert request_matching_cache_recovery(format_id, db, admin)["already_ready"] == 1
 
 
 def test_v10_provisor_snapshot_cannot_materialize_contradictory_assignment(pg_engine, monkeypatch):

@@ -29,7 +29,7 @@ from ..models import (
 from ..timezone import now_kz_naive
 from .competitor_assignments import get_assigned_competitor_price_lists
 from .competitor_matching import provisor_offer_has_compatible_identity
-from .pricing_workflow.locks import acquire_transaction_write_locks
+from .pricing_workflow.locks import PricingWorkflowConflict, WorkflowLockKey, acquire_transaction_write_locks
 from .competitor_read_models import (
     refresh_emit_percentile_source_summaries,
     refresh_regular_percentile_source_summaries,
@@ -2668,6 +2668,13 @@ def _regular_delete_identities(competitor_identities: set[str]) -> set[str]:
     return out
 
 
+def refresh_regular_percentiles_for_sources(*, db: Session, source_ids: list[int]) -> dict[str, Any]:
+    identities = _regular_competitor_identities_for_price_lists(db=db, price_list_ids=source_ids)
+    if not identities:
+        return {}
+    return recalculate_regular_competitor_percentiles(db=db, competitor_identities=identities)
+
+
 def recalculate_regular_competitor_percentiles(
     *,
     db: Session,
@@ -2675,6 +2682,12 @@ def recalculate_regular_competitor_percentiles(
 ) -> dict[str, Any]:
     identities = {str(item or "").strip().casefold() for item in (competitor_identities or set()) if str(item or "").strip()}
     if (db.get_bind().dialect.name or "").lower() == "postgresql":
+        # Distinct format/source locks can protect writers to the same canonical pool.
+        # Fail with a retryable conflict instead of waiting while holding those locks.
+        key = WorkflowLockKey(0x494E4B03, 1, "regular_percentile_publication")
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:namespace, :id)"),
+                         {"namespace": key.namespace, "id": key.resource_id}):
+            raise PricingWorkflowConflict(key, stage="regular_percentile_publication")
         summary = _recalculate_regular_competitor_percentiles_postgresql(db=db, competitor_identities=identities)
     else:
         summary = _recalculate_regular_competitor_percentiles_python(db=db, competitor_identities=identities)
@@ -3252,19 +3265,6 @@ def recalculate_percentiles_for_price_lists(
             "warnings": [],
         }
 
-    regular_identities = _regular_competitor_identities_for_price_lists(db=db, price_list_ids=ids)
-    regular_summary = (
-        recalculate_regular_competitor_percentiles(db=db, competitor_identities=regular_identities)
-        if regular_identities
-        else {
-            "regularCompetitorsProcessed": 0,
-            "regularSourceRowsSelected": 0,
-            "regularProductsGrouped": 0,
-            "regularPercentileRowsDeleted": 0,
-            "regularPercentileRowsWritten": 0,
-        }
-    )
-
     rows = db.execute(
         select(PriceFormatCompetitorAssignment, CompetitorPriceList, PriceFormat)
         .join(CompetitorPriceList, CompetitorPriceList.id == PriceFormatCompetitorAssignment.competitor_price_list_id)
@@ -3315,6 +3315,13 @@ def recalculate_percentiles_for_price_lists(
         }
 
     unique_source_count = len({item for ids_for_format in by_format.values() for item in ids_for_format})
+    regular_summary = refresh_regular_percentiles_for_sources(db=db, source_ids=ids) or {
+        "regularCompetitorsProcessed": 0,
+        "regularSourceRowsSelected": 0,
+        "regularProductsGrouped": 0,
+        "regularPercentileRowsDeleted": 0,
+        "regularPercentileRowsWritten": 0,
+    }
     rows_deleted = sum(int(item.get("rows_deleted") or 0) for item in summaries.values())
     rows_written = sum(int(item.get("rows_created") or 0) for item in summaries.values())
     percentile_total_sec = round(time.perf_counter() - started_at, 6)

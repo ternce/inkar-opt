@@ -4,6 +4,11 @@ from datetime import date
 from pydantic import BaseModel, Field
 
 
+class CreateProductRequest(BaseModel):
+    sku: str
+    name: str
+
+
 class UploadExcelResponse(BaseModel):
     price_formats: int = 0
     markup_ranges: int = 0
