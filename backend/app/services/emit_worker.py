@@ -47,6 +47,7 @@ from .percentile_preparation import mark_percentile_preparation_ready_for_catalo
 from .competitor_read_models import refresh_price_list_matched_item_counters
 from .competitor_source_config import (
     canonical_competitor_source_key, emit_display_aliases_from_source_key, emit_display_name,
+    emit_filial_id_from_source_key,
 )
 from .competitor_persist import _ensure_price_format
 from .pricing_workflow.locks import acquire_transaction_write_locks
@@ -3214,30 +3215,13 @@ def list_emit_jobs(db: Session, *, limit: int = 50, config: EmitConfig | None = 
     return [emit_job_to_dict(row, config=config) | {"id": row.id} for row in rows]
 
 
-def _canonical_emit_publication_sources(
-    db: Session, canonical_id: int, format_ids: list[int], refreshed_ids: list[int],
-) -> list[int]:
-    candidates = _selected_source_rows(db=db, price_format_id=canonical_id, require_assignment=False)
-    by_id = {row["price_list_id"]: row for row in candidates}
-    required = set(refreshed_ids)
-    proof = db.get(EmitAggregateProvenance, canonical_id, populate_existing=True)
-    if proof is not None:
-        required.update(int(entry[0]) for entry in json.loads(proof.source_scope))
-
-    for format_id in format_ids:
-        required.update(group.price_list_id for group in assigned_emit_percentile_groups(
-            db=db, target_price_format_id=format_id,
-        ))
-
-    # Bootstrap from positive historical output even where no current assignment
-    # references a regional contributor. A national-only history needs all
-    # persisted regional candidates for that exact competitor.
-    row = CompetitorPricePercentile
-    historical = db.execute(select(
-        row.percentile_scope, row.source_key, row.branch_name, row.competitor_name,
-    ).where(row.price_format_id == canonical_id, row.value > 0,
-            row.percentile_scope.in_((REGIONAL_SCOPE, KAZAKHSTAN_SCOPE))).distinct()).all()
-    for scope, key, branch, competitor in historical:
+def _match_historical_emit_sources(candidates, historical):
+    matches = {}
+    unresolved = set()
+    for scope, key, branch, competitor, _ in historical:
+        identity = (scope, key, branch, competitor)
+        if identity in matches:
+            continue
         matching = []
         aliases = emit_display_aliases_from_source_key(key)
         for candidate in candidates:
@@ -3252,9 +3236,78 @@ def _canonical_emit_publication_sources(
                 and (competitor == current_competitor or {competitor, current_competitor} <= aliases)
             ):
                 matching.append(candidate["price_list_id"])
+        if scope == KAZAKHSTAN_SCOPE and branch == KAZAKHSTAN_REGION and key == f"emit:kazakhstan:{competitor}":
+            alias_candidates = []
+            for candidate in candidates:
+                source_key = candidate["source_key"]
+                filial = emit_filial_id_from_source_key(source_key)
+                current = candidate["competitor_name"]
+                aliases = emit_display_aliases_from_source_key(source_key)
+                if (not filial or candidate["filial_id"] != filial or competitor == current
+                        or not {competitor, current} <= aliases):
+                    continue
+                # Require the historical regional output to link the same exact
+                # source key and list ID, independently of the national label.
+                regional_ids = {
+                    old_id for old_scope, old_key, old_branch, old_competitor, old_id in historical
+                    if old_scope == REGIONAL_SCOPE and old_key == source_key
+                    and old_competitor in aliases
+                    and (old_branch == candidate["branch_name"] or {old_branch, candidate["branch_name"]} <= aliases)
+                }
+                if regional_ids == {candidate["price_list_id"]}:
+                    alias_candidates.append(candidate)
+            if alias_candidates:
+                alias = alias_candidates[0]
+                if (matching or len(alias_candidates) != 1 or sum(
+                    candidate["competitor_name"] == alias["competitor_name"] for candidate in candidates
+                ) != 1):
+                    unresolved.add(f"ambiguous {scope}/{key}/{branch}/{competitor}")
+                    continue
+                matching = [alias["price_list_id"]]
         if not matching or (scope == REGIONAL_SCOPE and len(matching) != 1):
-            raise RuntimeError(f"Cannot preserve canonical Emit source {scope}/{key}/{branch}/{competitor}")
+            unresolved.add(f"{scope}/{key}/{branch}/{competitor}")
+            continue
+        matches[identity] = matching
+    if unresolved:
+        raise RuntimeError("Cannot preserve canonical Emit sources: " + "; ".join(sorted(unresolved)))
+    return matches
+
+
+def _canonical_emit_publication_sources(
+    db: Session, canonical_id: int, format_ids: list[int], refreshed_ids: list[int],
+    *, historical_outputs: dict | None = None,
+) -> list[int]:
+    candidates = [
+        row for row in _selected_source_rows(db=db, price_format_id=canonical_id, require_assignment=False)
+        if emit_filial_id_from_source_key(row["source_key"])
+    ]
+    by_id = {row["price_list_id"]: row for row in candidates}
+    required = set(refreshed_ids)
+    proof = db.get(EmitAggregateProvenance, canonical_id, populate_existing=True)
+    if proof is not None:
+        required.update(int(entry[0]) for entry in json.loads(proof.source_scope))
+
+    for format_id in format_ids:
+        required.update(group.price_list_id for group in assigned_emit_percentile_groups(
+            db=db, target_price_format_id=format_id,
+        ))
+
+    row = CompetitorPricePercentile
+    historical = db.execute(select(
+        row.percentile_scope, row.source_key, row.branch_name, row.competitor_name, row.competitor_price_list_id,
+    ).where(row.price_format_id == canonical_id, row.value > 0,
+            row.percentile_scope.in_((REGIONAL_SCOPE, KAZAKHSTAN_SCOPE))).distinct()).all()
+    for identity, matching in _match_historical_emit_sources(candidates, historical).items():
         required.update(matching)
+        if historical_outputs is None:
+            continue
+        scope = identity[0]
+        if scope == KAZAKHSTAN_SCOPE:
+            competitor = by_id[matching[0]]["competitor_name"]
+            historical_outputs[identity] = (scope, f"emit:kazakhstan:{competitor}", KAZAKHSTAN_REGION, competitor)
+        else:
+            source = by_id[matching[0]]
+            historical_outputs[identity] = (scope, source["source_key"], source["branch_name"], source["competitor_name"])
 
     if not required or not required.issubset(by_id):
         raise RuntimeError(f"Missing or ineligible canonical Emit lists: {sorted(required - by_id.keys())}")
@@ -3326,7 +3379,7 @@ def _recalculate_percentiles_for_emit_rows(
         # Format-context callers already request the full eligible catalog.
         publication_ids = sorted(row["price_list_id"] for row in _selected_source_rows(
             db=db, price_format_id=canonical_id, require_assignment=False,
-        ))
+        ) if emit_filial_id_from_source_key(row["source_key"]))
         if not set(required).issubset(publication_ids):
             raise RuntimeError("Canonical Emit catalog omits required lists")
     acquire_transaction_write_locks(db, source_ids=publication_ids, retry_timeout_seconds=5.0)

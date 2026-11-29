@@ -173,11 +173,16 @@ def main():
             FROM price_format_percentile_preparations ORDER BY price_format_id
         """))
         format_ids = [pf.id for pf in formats]
+        historical_outputs = {}
         if not args.apply:
             required = _canonical_emit_publication_sources(
                 db, canonical_id, format_ids, args.list_ids or [],
+                historical_outputs=historical_outputs,
             )
-            emit("canonical_scope_for_review", source_list_ids=required)
+            emit("canonical_scope_for_review", source_list_ids=required, reconciled=[
+                {"historical": old, "current": current} for old, current in historical_outputs.items()
+                if old != current
+            ])
             return
 
         source_ids = sorted(set(args.list_ids))
@@ -186,7 +191,9 @@ def main():
         acquire_transaction_write_locks(
             db, price_format_ids=format_ids, source_ids=source_ids, retry_timeout_seconds=5.0,
         )
-        required = _canonical_emit_publication_sources(db, canonical_id, format_ids, source_ids)
+        required = _canonical_emit_publication_sources(
+            db, canonical_id, format_ids, source_ids, historical_outputs=historical_outputs,
+        )
         if required != source_ids:
             raise RuntimeError(f"Approved scope omits canonical lists: {sorted(set(required) - set(source_ids))}")
         selected = _selected_source_rows(
@@ -222,23 +229,13 @@ def main():
         source_triples = {(r["source_key"], r["branch_name"], r["competitor_name"]) for r in selected}
         if not source_triples <= {key[1:4] for key in positive if key[0] == "regional"}:
             raise RuntimeError("A selected source produced no positive regional output.")
-        competitors = {r["competitor_name"] for r in selected}
         lost = []
         for row in before:
             scope, key, branch, competitor, level = group_key(row)
             if not row["positive"] or scope not in {"regional", "kazakhstan"}:
                 continue
-            if scope == "regional" and not key:
-                keys = {k for k, b, c in source_triples if (b, c) == (branch, competitor)}
-            else:
-                keys = {key}
-            covered = any(
-                (scope, k, branch, competitor, level) in positive
-                and ((k, branch, competitor) in source_triples if scope == "regional"
-                     else competitor in competitors)
-                for k in keys
-            )
-            if not covered:
+            current = historical_outputs.get((scope, key, branch, competitor))
+            if current is None or (*current, level) not in positive:
                 lost.append(group_key(row))
         if lost:
             raise RuntimeError(f"Historical positive groups lost verified coverage: {lost}")
