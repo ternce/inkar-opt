@@ -122,8 +122,6 @@ def main():
         evidence, = rows(db, """
             SELECT (SELECT max(last_success_at) FROM competitor_price_lists) AS latest_source_success,
                    (SELECT max(price_date) FROM competitor_price_lists) AS latest_source_price_date,
-                   (SELECT max(generated_at) FROM competitor_price_percentiles
-                    WHERE price_format_id = 4) AS latest_canonical_generation,
                    (SELECT count(*) FROM emit_aggregate_provenance) AS proof_count
         """)
         before = coverage(db, canonical_id)
