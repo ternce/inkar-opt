@@ -1,5 +1,6 @@
 """Isolated matcher audit. Expected failures retain a release-blocking reproduction."""
 import pytest
+import json
 from sqlalchemy import select
 
 from backend.app.models import (
@@ -20,6 +21,103 @@ from backend.app.services.competitor_persist import persist_provisor_prices
 from backend.app.services.provisor_identity import provisor_product_expr, row_mapping_key_for_item
 from backend.tests.test_provisor_goods_id_matching import _item, _price_format, _price_list, _product, _session
 from backend.tests.test_provisor_matching_integrity import pricing_session
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("percentile:5:regional:emit:1106:Aktau:Emit:p20", 100),
+    ("percentile:98:regional:emit:1106:Aktau:Emit:p20", 100),
+    ("percentile:emit:1106:Emit:Aktau:p20", 100),
+    ("percentile:5:kazakhstan:emit:kazakhstan:Emit:Kazakhstan:Emit:p20", 140),
+    ("percentile:98:kazakhstan:emit:kazakhstan:Emit:Kazakhstan:Emit:p20", 140),
+    ("percentile:emit:kazakhstan:Emit:Emit:Kazakhstan:p20", 140),
+    ("percentile:98:kazakhstan:emit:kazakhstan:Emit:Aktau:Emit:p20", None),
+    ("percentile:98:kazakhstan:emit:1106:Kazakhstan:Emit:p20", None),
+    ("percentile:98:kazakhstan:emit:kazakhstan:Other:Kazakhstan:Other:p20", None),
+])
+def test_verified_emit_price_uses_exact_scope_and_historical_identity(pricing_session, monkeypatch, name, expected):
+    from backend.app.models import PriceFormat
+    from backend.app.services.competitor_percentiles import recalculate_emit_percentiles_globally
+    from backend.app.services.pricing import emit_pricing_readiness, load_percentile_price_cache
+
+    db = pricing_session
+    monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "true")
+    canonical = PriceFormat(id=4, code="CANONICAL", name="Canonical")
+    pf = PriceFormat(id=5, code="CUSTOMER", name="Customer", competitor_price_mode="percentile")
+    db.add_all([canonical, pf])
+    db.flush()
+    product = _product(db, name="Test medicine 20 mg N10", code="HOTFIX")
+    source_ids = []
+    for filial, branch, price in [(1106, "Aktau", 100), (1052, "Almaty", 300)]:
+        source = _price_list(db, canonical, source_key=str(filial))
+        source.source_type = "emit"
+        source.source_key = f"emit:{filial}"
+        source.branch_name = branch
+        source.competitor_name = "Emit"
+        offer = _item(db, source, distributor_goods_id=f"OFFER-{filial}", name=product.name)
+        offer.product_id = product.id
+        offer.distributor_price = price
+        source_ids.append(source.id)
+    db.add(PriceFormatCompetitorAssignment(
+        price_format_id=pf.id, competitor_price_list_id=source_ids[0], is_active=True,
+    ))
+    db.add(CompetitorPrice(price_format_id=pf.id, source_name=name, coefficient=1))
+    db.flush()
+    recalculate_emit_percentiles_globally(db=db, source_price_list_ids=source_ids)
+    cache = load_percentile_price_cache(db, pf.id)
+    values = [value for value, key, *_ in cache.get(product.id, {}).get(20, []) if key == name]
+    assert values == ([] if expected is None else [expected])
+    assert (emit_pricing_readiness(db, pf, price_cache=cache)["code"] == "READY") == (expected is not None)
+
+
+@pytest.mark.parametrize("failure", [None, "stale", "publisher"])
+def test_worker_keeps_unassigned_fifth_historical_source(pricing_session, monkeypatch, failure):
+    from backend.app.models import PriceFormat
+    from backend.app.services import emit_worker
+    from backend.app.services.competitor_percentiles import recalculate_emit_percentiles_globally
+
+    db = pricing_session
+    monkeypatch.setenv("GLOBAL_EMIT_PERCENTILES", "true")
+    canonical = PriceFormat(id=4, code="CANONICAL", name="Canonical")
+    db.add(canonical)
+    db.flush()
+    product = _product(db, name="Test medicine 20 mg N10", code="FIVE")
+    sources = []
+    for filial in (1106, 1108, 1111, 1052, 1149):
+        source = _price_list(db, canonical, source_key=str(filial))
+        source.source_type = "emit"
+        source.source_key = f"emit:{filial}"
+        source.branch_name = f"Branch {filial}"
+        source.competitor_name = "Emit"
+        offer = _item(db, source, distributor_goods_id=f"OFFER-{filial}", name=product.name)
+        offer.product_id = product.id
+        offer.distributor_price = 100
+        sources.append(source)
+    db.flush()
+    ids = [source.id for source in sources]
+    recalculate_emit_percentiles_globally(db=db, source_price_list_ids=ids)
+    proof = db.get(EmitAggregateProvenance, 4)
+    if failure is None:
+        db.delete(proof)  # Restore snapshot has historical rows and an empty proof table.
+        db.flush()
+        result = emit_worker._recalculate_percentiles_for_emit_rows(db, price_list_ids=ids[:4], scope_to_price_list_ids=True)
+        assert result["canonical_publication_price_list_ids"] == ids
+        assert {row[0] for row in json.loads(db.get(EmitAggregateProvenance, 4).source_scope)} == set(ids)
+        return
+
+    before = (proof.source_scope, proof.output_fingerprint)
+    if failure == "publisher":
+        def fail_after_publication(**kwargs):
+            recalculate_emit_percentiles_globally(**kwargs)
+            raise RuntimeError("injected publisher failure")
+
+        monkeypatch.setattr(emit_worker, "recalculate_emit_percentiles_globally", fail_after_publication)
+    with pytest.raises(RuntimeError, match="stale or inactive|injected publisher failure"), db.begin_nested():
+        if failure == "stale":
+            sources[-1].last_refresh_status = "stale"
+            db.flush()
+        emit_worker._recalculate_percentiles_for_emit_rows(db, price_list_ids=ids[:4], scope_to_price_list_ids=True)
+    proof = db.get(EmitAggregateProvenance, 4)
+    assert (proof.source_scope, proof.output_fingerprint) == before
 
 
 CASES = [

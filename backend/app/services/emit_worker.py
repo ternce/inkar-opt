@@ -30,13 +30,24 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, object_session, sessionmaker
 
 from ..config import Settings
-from ..models import CompetitorPriceList, CompetitorPriceListItem, PriceFormat, RefreshJob, RefreshLock
+from ..models import (
+    CompetitorPriceList, CompetitorPriceListItem, CompetitorPricePercentile,
+    EmitAggregateProvenance, PriceFormat, RefreshJob, RefreshLock,
+)
 from .db_time import db_now
-from .competitor_percentiles import recalculate_emit_percentiles_globally
-from .emit_percentile_resolver import global_emit_percentile_storage_price_format_id
+from .competitor_percentiles import (
+    _emit_aggregate_is_current, _emit_live_source_scope, _selected_source_rows,
+    recalculate_emit_percentiles_globally,
+)
+from .emit_percentile_resolver import (
+    KAZAKHSTAN_REGION, KAZAKHSTAN_SCOPE, REGIONAL_SCOPE, assigned_emit_percentile_groups,
+    global_emit_percentile_storage_price_format_id,
+)
 from .percentile_preparation import mark_percentile_preparation_ready_for_catalog
 from .competitor_read_models import refresh_price_list_matched_item_counters
-from .competitor_source_config import canonical_competitor_source_key, emit_display_name
+from .competitor_source_config import (
+    canonical_competitor_source_key, emit_display_aliases_from_source_key, emit_display_name,
+)
 from .competitor_persist import _ensure_price_format
 from .pricing_workflow.locks import acquire_transaction_write_locks
 from .manufacturers import _clean_text, _extract_manufacturer_cleaned, _normalize_manufacturer_cleaned, resolve_manufacturer
@@ -3203,6 +3214,56 @@ def list_emit_jobs(db: Session, *, limit: int = 50, config: EmitConfig | None = 
     return [emit_job_to_dict(row, config=config) | {"id": row.id} for row in rows]
 
 
+def _canonical_emit_publication_sources(
+    db: Session, canonical_id: int, format_ids: list[int], refreshed_ids: list[int],
+) -> list[int]:
+    candidates = _selected_source_rows(db=db, price_format_id=canonical_id, require_assignment=False)
+    by_id = {row["price_list_id"]: row for row in candidates}
+    required = set(refreshed_ids)
+    proof = db.get(EmitAggregateProvenance, canonical_id, populate_existing=True)
+    if proof is not None:
+        required.update(int(entry[0]) for entry in json.loads(proof.source_scope))
+
+    for format_id in format_ids:
+        required.update(group.price_list_id for group in assigned_emit_percentile_groups(
+            db=db, target_price_format_id=format_id,
+        ))
+
+    # Bootstrap from positive historical output even where no current assignment
+    # references a regional contributor. A national-only history needs all
+    # persisted regional candidates for that exact competitor.
+    row = CompetitorPricePercentile
+    historical = db.execute(select(
+        row.percentile_scope, row.source_key, row.branch_name, row.competitor_name,
+    ).where(row.price_format_id == canonical_id, row.value > 0,
+            row.percentile_scope.in_((REGIONAL_SCOPE, KAZAKHSTAN_SCOPE))).distinct()).all()
+    for scope, key, branch, competitor in historical:
+        matching = []
+        aliases = emit_display_aliases_from_source_key(key)
+        for candidate in candidates:
+            current_branch = candidate["branch_name"]
+            current_competitor = candidate["competitor_name"]
+            if scope == KAZAKHSTAN_SCOPE:
+                if (branch == KAZAKHSTAN_REGION and key == f"emit:kazakhstan:{competitor}"
+                        and current_competitor == competitor):
+                    matching.append(candidate["price_list_id"])
+            elif (not key or candidate["source_key"] == key) and (
+                (branch == current_branch or {branch, current_branch} <= aliases)
+                and (competitor == current_competitor or {competitor, current_competitor} <= aliases)
+            ):
+                matching.append(candidate["price_list_id"])
+        if not matching or (scope == REGIONAL_SCOPE and len(matching) != 1):
+            raise RuntimeError(f"Cannot preserve canonical Emit source {scope}/{key}/{branch}/{competitor}")
+        required.update(matching)
+
+    if not required or not required.issubset(by_id):
+        raise RuntimeError(f"Missing or ineligible canonical Emit lists: {sorted(required - by_id.keys())}")
+    available = _emit_live_source_scope(db, sorted(required))
+    if {row["price_list_id"] for row in available} != required:
+        raise RuntimeError("Canonical Emit scope contains stale or inactive lists")
+    return sorted(required)
+
+
 def _recalculate_percentiles_for_emit_rows(
     db: Session,
     *,
@@ -3252,17 +3313,43 @@ def _recalculate_percentiles_for_emit_rows(
         )
 
     scoped_ids = sorted(set(ids))
+    canonical_id = global_emit_percentile_storage_price_format_id()
     acquire_transaction_write_locks(
         db,
-        price_format_ids=all_price_format_ids,
-        source_ids=scoped_ids,
+        price_format_ids=[*all_price_format_ids, canonical_id],
         retry_timeout_seconds=5.0,
         retry_interval_seconds=0.2,
     )
+    required = _canonical_emit_publication_sources(db, canonical_id, all_price_format_ids, scoped_ids)
+    publication_ids = required
+    if not scope_to_price_list_ids:
+        # Format-context callers already request the full eligible catalog.
+        publication_ids = sorted(row["price_list_id"] for row in _selected_source_rows(
+            db=db, price_format_id=canonical_id, require_assignment=False,
+        ))
+        if not set(required).issubset(publication_ids):
+            raise RuntimeError("Canonical Emit catalog omits required lists")
+    acquire_transaction_write_locks(db, source_ids=publication_ids, retry_timeout_seconds=5.0)
+    if _canonical_emit_publication_sources(db, canonical_id, all_price_format_ids, scoped_ids) != required:
+        raise RuntimeError("Canonical Emit scope changed while acquiring locks")
     result = recalculate_emit_percentiles_globally(
         db=db,
-        source_price_list_ids=scoped_ids if scope_to_price_list_ids else None,
+        source_price_list_ids=publication_ids,
     )
+    proof = db.get(EmitAggregateProvenance, canonical_id)
+    sources = _emit_live_source_scope(db, publication_ids)
+    if (proof is None or {row[0] for row in json.loads(proof.source_scope)} != set(publication_ids)
+            or not _emit_aggregate_is_current(db, canonical_id, sources)):
+        raise RuntimeError("Canonical Emit publication did not verify for its full source scope")
+    row = CompetitorPricePercentile
+    positive = set(db.execute(select(
+        row.competitor_price_list_id, row.source_key, row.branch_name, row.competitor_name,
+    ).where(row.price_format_id == canonical_id, row.percentile_scope == REGIONAL_SCOPE,
+            row.competitor_price_list_id.in_(publication_ids), row.value > 0).distinct()).all())
+    missing = sorted(source_id for source_id, *identity in json.loads(proof.source_scope)
+                     if (source_id, *identity) not in positive)
+    if missing:
+        raise RuntimeError(f"Canonical Emit lists lack positive eligible output: {missing}")
     summaries = dict(result.get("summaries") or {})
     target_format_ids = list(all_price_format_ids)
     if "target_price_format_ids" in result:
@@ -3303,6 +3390,7 @@ def _recalculate_percentiles_for_emit_rows(
         ),
         "competitor_price_list_id": scoped_ids[0] if len(scoped_ids) == 1 else None,
         "competitor_price_list_ids": scoped_ids,
+        "canonical_publication_price_list_ids": publication_ids,
         "percentile_commit_elapsed": commit_elapsed,
         "percentile_total_elapsed": round(time.perf_counter() - rebuild_started, 3),
     })

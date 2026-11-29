@@ -50,6 +50,8 @@ from .competitors.percentiles.sources import (
 from .competitor_assignments import get_assigned_competitor_price_lists
 from .competitor_source_config import emit_display_name_from_source_key
 from .emit_percentile_resolver import (
+    KAZAKHSTAN_REGION,
+    KAZAKHSTAN_SCOPE,
     assigned_emit_percentile_group_keys,
     assigned_emit_percentile_groups,
     emit_row_matches_assigned_group,
@@ -999,8 +1001,26 @@ def required_emit_inputs(db: Session, pf: PriceFormat) -> list[dict]:
         key_marker = name.find(":emit:")
         if key_marker < 0:
             continue
-        key = "emit:" + name[key_marker + len(":emit:"):].split(":", 1)[0]
-        selected_groups = [group for group in groups if group.source_key == key]
+        suffix = name[key_marker + len(":emit:"):]
+        key = "emit:" + suffix.split(":", 1)[0]
+        if key == "emit:kazakhstan":
+            level = name.rsplit(":p", 1)[-1]
+            national_groups = []
+            if level.isascii() and level.isdigit():
+                for group in groups:
+                    row = CompetitorPricePercentile(
+                        source_key=f"emit:kazakhstan:{group.competitor_name}",
+                        competitor_name=group.competitor_name, branch_name=KAZAKHSTAN_REGION,
+                        percentile_scope=KAZAKHSTAN_SCOPE, percentile=int(level),
+                    )
+                    if _emit_config_names(row, _percentile_source_name_for_row(row, pf.id), {name}, active=True):
+                        national_groups.append(group)
+            competitors = {group.competitor_name for group in national_groups}
+            selected_groups = national_groups if len(competitors) == 1 else []
+            if selected_groups:
+                key = f"emit:kazakhstan:{selected_groups[0].competitor_name}"
+        else:
+            selected_groups = [group for group in groups if group.source_key == key]
         requirements.append({"source": name, "sourceKey": key,
                              "sourceListIds": [group.price_list_id for group in selected_groups],
                              "sourceBranches": sorted({group.branch_name for group in selected_groups})})
@@ -1048,7 +1068,8 @@ def emit_pricing_readiness(db: Session, pf: PriceFormat, *, requirements=None, p
                                                   competitor_name=competitor, percentile_scope=scope, percentile=level)
             if aliases.intersection({
                 _percentile_source_name_for_row(candidate, pf.id), _legacy_emit_percentile_source_name(candidate),
-            }):
+            }) or _emit_config_names(candidate, _percentile_source_name_for_row(candidate, pf.id),
+                                     {item["source"]}, active=bool(item["sourceListIds"])):
                 candidates.add(fmt)
         item["code"] = (
             "BLOCKED_STALE_PROVENANCE" if candidates & proofs else
@@ -1113,6 +1134,25 @@ def _legacy_emit_percentile_source_name(row: CompetitorPricePercentile) -> str:
     return f"percentile:{row.source_key}:{row.competitor_name}:{row.branch_name}:p{row.percentile}"
 
 
+def _emit_config_names(row, source_name, assigned_configs, *, active):
+    names = emit_percentile_source_name_aliases(source_name)
+    matches = names.intersection(assigned_configs)
+    if not active:
+        return matches
+    legacy = _legacy_emit_percentile_source_name(row)
+    if legacy in assigned_configs:
+        matches.add(legacy)
+    # Compare the entire generated identity after the numeric format prefix.
+    # The active assignment authorizes the source in the consuming format.
+    identity = source_name.split(":", 2)[2]
+    for name in assigned_configs:
+        parts = name.split(":", 2)
+        if len(parts) == 3 and parts[0] == "percentile" and parts[1].isascii() and parts[1].isdigit():
+            if parts[2] == identity:
+                matches.add(name)
+    return matches
+
+
 def _percentile_cache_entry(
     *,
     row: CompetitorPricePercentile,
@@ -1142,36 +1182,34 @@ def _resolve_percentile_rows(
         branch = str(row.branch_name or "")
         competitor = str(row.competitor_name or "")
         source_name = _percentile_source_name_for_row(row, price_format_id)
-        candidate_source_names = [source_name]
-        if is_emit_source_key(source_key):
-            candidate_source_names = sorted(emit_percentile_source_name_aliases(source_name))
-        cfg = None
-        matched_source_name = source_name
-        for candidate_source_name in candidate_source_names:
-            cfg = assigned_configs.get(candidate_source_name)
-            if cfg is not None:
-                matched_source_name = candidate_source_name
-                break
-        is_assigned_source = matched_source_name in assigned_source_names
         is_active_emit_row = emit_row_matches_assigned_group(row, active_groups)
 
         if is_emit_source_key(source_key) or is_active_emit_row:
-            if row.percentile_scope != REGIONAL_SCOPE:
+            national = row.percentile_scope == KAZAKHSTAN_SCOPE
+            if national and (
+                branch != KAZAKHSTAN_REGION or source_key != f"emit:kazakhstan:{competitor}"
+                or not any(active_competitor == competitor for _, active_competitor, _ in active_groups)
+            ):
                 continue
-            if not is_assigned_source:
-                if legacy_percentile_number is None or int(row.percentile) != int(legacy_percentile_number):
+            if row.percentile_scope not in {REGIONAL_SCOPE, KAZAKHSTAN_SCOPE}:
+                continue
+            matches = _emit_config_names(row, source_name, assigned_configs, active=is_active_emit_row)
+            if len(matches) > 1:
+                continue
+            if not matches:
+                if national or legacy_percentile_number is None or int(row.percentile) != int(legacy_percentile_number):
                     continue
                 if not is_active_emit_row:
                     continue
                 source_name = _legacy_emit_percentile_source_name(row)
                 coefficient = Decimal("1")
             else:
-                coefficient = _as_decimal(getattr(cfg, "coefficient", None), Decimal("1")) or Decimal("1")
-                source_name = matched_source_name
+                source_name = next(iter(matches))
+                coefficient = _as_decimal(assigned_configs[source_name].coefficient, Decimal("1")) or Decimal("1")
         else:
-            if not is_assigned_source:
+            if source_name not in assigned_source_names:
                 continue
-            coefficient = _as_decimal(getattr(cfg, "coefficient", None), Decimal("1")) or Decimal("1")
+            coefficient = _as_decimal(assigned_configs[source_name].coefficient, Decimal("1")) or Decimal("1")
 
         entry = _percentile_cache_entry(row=row, source_name=source_name, coefficient=coefficient)
         if entry is None:

@@ -1362,7 +1362,7 @@ def test_emit_percentile_rebuild_uses_assigned_price_format_not_first_format(tmp
     db = _session()
     first_pf = PriceFormat(code="FIRST", name="FIRST", branch="Other")
     selected_pf = PriceFormat(code="SELECTED", name="SELECTED", branch="Emit International Almaty")
-    product = Product(code="163571", name="163571", cost=100, provisor_goods_id=163571)
+    product = Product(code="163571", name="Test medicine 20 mg N10", cost=100, provisor_goods_id=163571)
     db.add_all([first_pf, selected_pf, product])
     db.flush()
     staging = tmp_path / "stage.sqlite"
@@ -1370,9 +1370,9 @@ def test_emit_percentile_rebuild_uses_assigned_price_format_not_first_format(tmp
     source.write_text(
         "\n".join(
             [
-                json.dumps({"id": 1, "goodsId": 163571, "distributorGoodsName": "A", "distributorGoodsId": "163571", "goodsPrice": 8688.26}),
-                json.dumps({"id": 2, "goodsId": 163571, "distributorGoodsName": "A", "distributorGoodsId": "163571", "goodsPrice": 8989.73}),
-                json.dumps({"id": 3, "goodsId": 163571, "distributorGoodsName": "A", "distributorGoodsId": "163571", "goodsPrice": 9358.46}),
+                json.dumps({"id": 1, "goodsId": 163571, "distributorGoodsName": product.name, "distributorGoodsId": "163571", "goodsPrice": 8688.26}),
+                json.dumps({"id": 2, "goodsId": 163571, "distributorGoodsName": product.name, "distributorGoodsId": "163571", "goodsPrice": 8989.73}),
+                json.dumps({"id": 3, "goodsId": 163571, "distributorGoodsName": product.name, "distributorGoodsId": "163571", "goodsPrice": 9358.46}),
             ]
         ),
         encoding="utf-8",
@@ -1422,7 +1422,7 @@ def test_emit_percentile_rebuild_uses_assigned_price_format_not_first_format(tmp
 def test_emit_percentile_rebuild_explicit_format_does_not_create_assignment(tmp_path):
     db = _session()
     pf = PriceFormat(code="888", name="Format 888", branch="Emit International Almaty")
-    product = Product(code="163571", name="163571", cost=100, provisor_goods_id=163571)
+    product = Product(code="163571", name="Test medicine 20 mg N10", cost=100, provisor_goods_id=163571)
     db.add_all([pf, product])
     db.flush()
     staging = tmp_path / "stage.sqlite"
@@ -1430,8 +1430,8 @@ def test_emit_percentile_rebuild_explicit_format_does_not_create_assignment(tmp_
     source.write_text(
         "\n".join(
             [
-                json.dumps({"id": 1, "goodsId": 163571, "distributorGoodsName": "A", "distributorGoodsId": "163571", "goodsPrice": 8688.26}),
-                json.dumps({"id": 2, "goodsId": 163571, "distributorGoodsName": "A", "distributorGoodsId": "163571", "goodsPrice": 8989.73}),
+                json.dumps({"id": 1, "goodsId": 163571, "distributorGoodsName": product.name, "distributorGoodsId": "163571", "goodsPrice": 8688.26}),
+                json.dumps({"id": 2, "goodsId": 163571, "distributorGoodsName": product.name, "distributorGoodsId": "163571", "goodsPrice": 8989.73}),
             ]
         ),
         encoding="utf-8",
@@ -1517,7 +1517,7 @@ def test_emit_percentile_rebuild_without_assignment_materializes_global_catalog(
     assert db.query(CompetitorPricePercentile).filter(CompetitorPricePercentile.price_format_id == 4).count() > 0
 
 
-def test_scheduled_emit_percentile_rebuild_scopes_each_refreshed_region():
+def test_scheduled_emit_percentile_rebuild_preserves_assigned_regions():
     db = _session()
     pf = PriceFormat(code="FMT", name="Format")
     product = Product(code="SKU1", name="Product", cost=100, provisor_goods_id=1)
@@ -1576,8 +1576,8 @@ def test_scheduled_emit_percentile_rebuild_scopes_each_refreshed_region():
         CompetitorPricePercentile.price_format_id == global_emit_percentile_storage_price_format_id(),
         CompetitorPricePercentile.percentile_scope == "regional",
     ).all()
-    assert {row.source_key for row in rows_after_first} == {"emit:1108"}
-    assert {row.branch_name for row in rows_after_first} == {almaty_name}
+    assert {row.source_key for row in rows_after_first} == {"emit:1108", "emit:1107"}
+    assert {row.branch_name for row in rows_after_first} == {almaty_name, astana_name}
 
     second = _recalculate_percentiles_for_emit_rows(
         db,

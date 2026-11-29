@@ -366,13 +366,12 @@ def _selected_source_rows(
         candidates = db.execute(stmt.order_by(CompetitorPriceList.id.asc())).scalars().all()
         if global_emit_percentiles_enabled() and price_format_id != global_emit_percentile_storage_price_format_id():
             candidates = [row for row in candidates if not canonical_emit_source_key(row)]
+        candidates = [row for row in candidates if _is_emit_price_list(row) and _source_key(row)]
         counts = _matched_positive_counts_by_price_list(db=db, price_list_ids=[int(row.id) for row in candidates if row.id is not None])
         selected_rows = [
             row
             for row in candidates
             if row.id is not None
-            and _is_emit_price_list(row)
-            and _source_key(row)
             and int(counts.get(int(row.id), 0)) > 0
         ]
 
