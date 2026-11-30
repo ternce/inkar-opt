@@ -1730,6 +1730,53 @@ def _emit_eligible_price_batches(db: Session, source_ids: list[int], *, fingerpr
                 yield eligible
 
 
+_EMIT_PERCENTILE_COLUMNS = """
+    price_format_id, product_id, competitor_price_list_id, source_type, source_key,
+    branch_name, competitor_name, percentile_scope, percentile, value, source_count,
+    price_count, used_price_count, status, updated_at
+"""
+
+# Join one aggregate row per product and source group before expanding the
+# five levels. Multi-array unnest pads a missing value array with NULLs.
+_EMIT_REGIONAL_SELECT = """WITH source_groups AS (
+    SELECT branch_name, competitor_name, source_key, min(price_list_id) AS group_id,
+           min(source_type) AS source_type
+    FROM tmp_emit_percentile_sources
+    GROUP BY branch_name, competitor_name, source_key
+), source_members AS (
+    SELECT s.price_list_id, sg.group_id
+    FROM tmp_emit_percentile_sources s
+    JOIN source_groups sg USING (branch_name, competitor_name, source_key)
+), calculated_arrays AS (
+    SELECT i.product_id, s.group_id,
+           count(*)::integer AS price_count,
+           count(DISTINCT i.price_list_id)::integer AS source_count,
+           percentile_cont(ARRAY[0.10, 0.20, 0.30, 0.40, 0.60])
+               WITHIN GROUP (ORDER BY i.distributor_price) AS percentile_values
+    FROM tmp_emit_eligible_prices i
+    JOIN source_members s ON s.price_list_id = i.price_list_id
+    GROUP BY i.product_id, s.group_id
+)
+SELECT :price_format_id AS price_format_id, p.id AS product_id,
+       sg.group_id AS competitor_price_list_id, sg.source_type, sg.source_key,
+       sg.branch_name, sg.competitor_name, :regional_scope AS percentile_scope,
+       pct.percentile, pct.value, coalesce(c.source_count, 0) AS source_count,
+       coalesce(c.price_count, 0) AS price_count, coalesce(c.price_count, 0) AS used_price_count,
+       CASE
+           WHEN c.price_count IS NULL THEN :status_no_data
+           WHEN c.price_count = 1 THEN :status_one_price
+           ELSE :status_calculated
+       END AS status,
+       :updated_at AS updated_at
+FROM source_groups sg
+CROSS JOIN products p
+LEFT JOIN calculated_arrays c ON c.product_id = p.id AND c.group_id = sg.group_id
+CROSS JOIN LATERAL unnest(
+    ARRAY[10, 20, 30, 40, 60]::integer[], c.percentile_values
+) AS pct(percentile, value)
+"""
+
+
 def _stage_emit_eligible_prices(db: Session, source_ids: list[int], *, fingerprint) -> None:
     db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_emit_eligible_prices"))
     db.execute(text("""
@@ -1806,6 +1853,7 @@ def _recalculate_competitor_percentiles_postgresql(
         ),
         selected_sources,
     )
+    db.execute(text("ANALYZE tmp_emit_percentile_sources"))
 
     rows_before_by_source = {
         str(source_key or ""): int(count or 0)
@@ -1949,123 +1997,7 @@ def _recalculate_competitor_percentiles_postgresql(
         db, [int(source["price_list_id"]) for source in selected_sources], fingerprint=proof_inputs,
     )
     regional_result = db.execute(
-        text(
-            f"""
-            WITH matched_prices AS (
-                SELECT i.product_id, s.branch_name, s.competitor_name, s.source_key,
-                    s.price_list_id AS competitor_price_list_id, s.source_type, i.distributor_price
-                FROM tmp_emit_percentile_sources s
-                JOIN tmp_emit_eligible_prices i ON i.price_list_id = s.price_list_id
-            ),
-            calculated_arrays AS (
-                SELECT
-                    product_id,
-                    branch_name,
-                    competitor_name,
-                    source_key,
-                    min(competitor_price_list_id) AS competitor_price_list_id,
-                    min(source_type) AS source_type,
-                    count(*)::integer AS price_count,
-                    count(DISTINCT competitor_price_list_id)::integer AS source_count,
-                    percentile_cont(ARRAY[0.10, 0.20, 0.30, 0.40, 0.60])
-                        WITHIN GROUP (ORDER BY distributor_price) AS percentile_values
-                FROM matched_prices
-                GROUP BY product_id, branch_name, competitor_name, source_key
-            ),
-            calculated AS (
-                SELECT
-                    ca.product_id,
-                    ca.branch_name,
-                    ca.competitor_name,
-                    ca.source_key,
-                    ca.competitor_price_list_id,
-                    ca.source_type,
-                    ca.price_count,
-                    ca.source_count,
-                    u.percentile,
-                    u.value
-                FROM calculated_arrays ca
-                CROSS JOIN LATERAL unnest(
-                    ARRAY[10, 20, 30, 40, 60]::integer[],
-                    ca.percentile_values
-                ) AS u(percentile, value)
-            ),
-            source_groups AS (
-                SELECT DISTINCT
-                    branch_name,
-                    competitor_name,
-                    source_key,
-                    min(price_list_id) OVER (PARTITION BY branch_name, competitor_name, source_key) AS competitor_price_list_id,
-                    min(source_type) OVER (PARTITION BY branch_name, competitor_name, source_key) AS source_type
-                FROM tmp_emit_percentile_sources
-            ),
-            insert_rows AS (
-                SELECT
-                    :price_format_id AS price_format_id,
-                    p.id AS product_id,
-                    sg.competitor_price_list_id,
-                    sg.source_type,
-                    sg.source_key,
-                    sg.branch_name,
-                    sg.competitor_name,
-                    :regional_scope AS percentile_scope,
-                    pct.percentile,
-                    c.value,
-                    coalesce(c.source_count, 0) AS source_count,
-                    coalesce(c.price_count, 0) AS price_count,
-                    coalesce(c.price_count, 0) AS used_price_count,
-                    CASE
-                        WHEN coalesce(c.price_count, 0) = 0 THEN :status_no_data
-                        WHEN c.price_count = 1 THEN :status_one_price
-                        ELSE :status_calculated
-                    END AS status,
-                    :updated_at AS updated_at
-                FROM source_groups sg
-                CROSS JOIN products p
-                CROSS JOIN (SELECT unnest(ARRAY[10, 20, 30, 40, 60]::integer[]) AS percentile) pct
-                LEFT JOIN calculated c
-                  ON c.product_id = p.id
-                 AND c.branch_name = sg.branch_name
-                 AND c.competitor_name = sg.competitor_name
-                 AND c.source_key = sg.source_key
-                 AND c.percentile = pct.percentile
-            )
-            INSERT INTO {publication_table} (
-                price_format_id,
-                product_id,
-                competitor_price_list_id,
-                source_type,
-                source_key,
-                branch_name,
-                competitor_name,
-                percentile_scope,
-                percentile,
-                value,
-                source_count,
-                price_count,
-                used_price_count,
-                status,
-                updated_at
-            )
-            SELECT
-                price_format_id,
-                product_id,
-                competitor_price_list_id,
-                source_type,
-                source_key,
-                branch_name,
-                competitor_name,
-                percentile_scope,
-                percentile,
-                value,
-                source_count,
-                price_count,
-                used_price_count,
-                status,
-                updated_at
-            FROM insert_rows
-            f"""
-        ),
+        text(f"INSERT INTO {publication_table} ({_EMIT_PERCENTILE_COLUMNS})\n{_EMIT_REGIONAL_SELECT}"),
         params,
     )
     regional_inserted = int(regional_result.rowcount or 0)
