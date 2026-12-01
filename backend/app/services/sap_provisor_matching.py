@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select, text, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -22,6 +22,9 @@ from .sku import normalize_sku
 
 
 ALLOWED_PAGE_SIZES = {25, 50, 100}
+
+
+from .provisor_identity import assign_primary_goods_id, identifying_goods_id, lock_primary_goods_owners
 
 
 class SapProvisorQueueUnavailable(ValueError):
@@ -363,11 +366,6 @@ def list_unmatched_sap_products(
     }
 
 
-def _lock_goods_identity(db: Session, goods_id: int) -> None:
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(goods_id)})
-
-
 def confirm_sap_provisor_mapping(
     db: Session,
     *,
@@ -379,11 +377,11 @@ def confirm_sap_provisor_mapping(
         goods_id = int(candidate.get("goodsId") or candidate.get("sourceExternalKey"))
     except (TypeError, ValueError) as exc:
         raise ValueError("Некорректный Provisor Goods ID") from exc
-    if goods_id <= 0 or str(candidate.get("sourceMatchKey") or "") != f"provisor:{goods_id}":
+    if identifying_goods_id(goods_id, candidate.get("fullName")) is None or str(candidate.get("sourceMatchKey") or "") != f"provisor:{goods_id}":
         raise ValueError("Ответ официального каталога Provisor не подтвердил Goods ID")
 
-    _lock_goods_identity(db, goods_id)
-    product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
+    locked_products = lock_primary_goods_owners(db, [product_id], [goods_id])
+    product = next((row for row in locked_products if row.id == product_id), None)
     if product is None:
         raise ValueError("Товар SAP больше не существует")
     active_products = _active_matching_products()
@@ -404,10 +402,9 @@ def confirm_sap_provisor_mapping(
     if existing_for_product is not None and existing_for_product.source_match_key != f"provisor:{goods_id}":
         raise ValueError("Товар уже имеет другое подтверждённое сопоставление Provisor")
 
-    direct_owner = db.scalar(
-        select(Product)
-        .where(Product.provisor_goods_id == goods_id, Product.id != product_id)
-        .with_for_update()
+    direct_owner = next(
+        (row for row in locked_products if row.id != product_id and row.provisor_goods_id == goods_id),
+        None,
     )
     mapping_owner = db.scalar(
         select(CompetitorCodeMapping)
@@ -440,7 +437,7 @@ def confirm_sap_provisor_mapping(
         confidence=100,
         created_by=username,
     )
-    product.provisor_goods_id = goods_id
+    assign_primary_goods_id(db, product, goods_id, name=candidate.get("fullName"))
     db.flush()
     touched = apply_mapping_to_matching_items(db=db, mapping=mapping, product=product)
     db.commit()

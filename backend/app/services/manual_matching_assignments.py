@@ -86,11 +86,17 @@ def reconcile_manual_matching_assignments(db: Session, worker_ids: tuple[int, in
 
 def lock_manual_matching_task(
     db: Session, product_id: int, user: AppUser, *, require_unmapped: bool = True,
+    provisor_goods_id: int | None = None,
 ) -> ManualMatchingAssignment | None:
     row = db.scalar(select(ManualMatchingAssignment).where(
         ManualMatchingAssignment.product_id == product_id,
     ).with_for_update())
-    db.scalar(select(Product.id).where(Product.id == product_id).with_for_update())
+    if provisor_goods_id is None:
+        db.scalar(select(Product.id).where(Product.id == product_id).with_for_update())
+    else:
+        from .provisor_identity import lock_primary_goods_owners
+
+        lock_primary_goods_owners(db, [product_id], [provisor_goods_id])
     if user.role != "admin":
         if row is None:
             raise HTTPException(status_code=409, detail="manual matching task is not assigned")

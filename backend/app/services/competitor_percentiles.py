@@ -6,9 +6,10 @@ import logging
 import os
 import time
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, literal_column, or_, select, text
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -18,6 +19,7 @@ from ..models import (
     PriceFormat,
     PriceFormatCompetitorAssignment,
     Product,
+    ProductExtra,
     RegularCompetitorPricePercentile,
 )
 from ..timezone import now_kz_naive
@@ -33,6 +35,8 @@ from .competitor_source_config import (
     default_percentile_mode_for_source,
     effective_percentile_mode,
 )
+from .competitor_matching import provisor_offer_has_compatible_identity
+from .provisor_identity import provisor_materialization_product_expr
 from .emit_percentile_resolver import canonical_emit_source_key, global_emit_percentile_storage_price_format_id
 from .emit_percentile_resolver import (
     authorized_emit_target_price_format_ids,
@@ -2604,10 +2608,15 @@ def _recalculate_regular_competitor_percentiles_python(
     competitor_identities: set[str],
 ) -> dict[str, Any]:
     started_at = time.perf_counter()
-    product_rows = db.execute(select(Product.id, Product.code, Product.provisor_goods_id)).all()
+    product_rows = db.execute(
+        select(Product.id, Product.code, Product.provisor_goods_id, Product.name, ProductExtra.manufacturer)
+        .outerjoin(ProductExtra, ProductExtra.product_id == Product.id)
+        .order_by(Product.id)
+    ).all()
+    product_identity = {product_id: (name, manufacturer) for product_id, _, _, name, manufacturer in product_rows}
     product_id_by_goods_id: dict[int, int] = {}
     product_id_by_code: dict[str, int] = {}
-    for product_id, code, goods_id in sorted(product_rows, key=lambda row: int(row[0])):
+    for product_id, code, goods_id, _, _ in product_rows:
         if goods_id is not None:
             product_id_by_goods_id.setdefault(int(goods_id), int(product_id))
         product_code = str(code or "").strip()
@@ -2616,7 +2625,8 @@ def _recalculate_regular_competitor_percentiles_python(
 
     rows = (
         db.execute(
-            select(CompetitorPriceList, CompetitorPriceListItem)
+            select(CompetitorPriceList, CompetitorPriceListItem,
+                   provisor_materialization_product_expr(CompetitorPriceListItem, allow_fallback=True))
             .join(CompetitorPriceListItem, CompetitorPriceListItem.price_list_id == CompetitorPriceList.id)
             .where(CompetitorPriceListItem.distributor_price.is_not(None))
             .order_by(CompetitorPriceList.id.asc(), CompetitorPriceListItem.id.asc())
@@ -2628,7 +2638,8 @@ def _recalculate_regular_competitor_percentiles_python(
     display_names: dict[str, str] = {}
     alias_identities_by_canonical: dict[str, set[str]] = defaultdict(set)
     source_rows = 0
-    for price_list, item in rows:
+    rebuilt_identities: set[str] = set()
+    for price_list, item, provisor_product_id in rows:
         if not _regular_price_list_is_usable(price_list):
             continue
         identity = regular_competitor_identity(price_list)
@@ -2637,33 +2648,39 @@ def _recalculate_regular_competitor_percentiles_python(
         for old_identity in {_stored_regular_competitor_identity(price_list), _legacy_regular_competitor_identity(price_list)}:
             if old_identity and old_identity != identity:
                 alias_identities_by_canonical[identity].add(old_identity)
-        product_id = int(item.product_id or 0)
-        if not product_id and item.provisor_goods_id is not None:
-            product_id = int(product_id_by_goods_id.get(int(item.provisor_goods_id)) or 0)
-        if not product_id:
-            matched_sku = str(item.matched_sku or "").strip()
-            distributor_goods_id = str(item.distributor_goods_id or "").strip()
-            product_id = int(product_id_by_code.get(matched_sku) or product_id_by_code.get(distributor_goods_id) or 0)
+        if price_list.source_type == "provisor":
+            rebuilt_identities.add(identity)
+            product_id = provisor_product_id
+            product_name, manufacturer = product_identity.get(product_id, ("", None))
+            if not provisor_offer_has_compatible_identity(
+                product_name, item.name, item.raw_name, item.distributor_goods_name,
+                product_manufacturer=manufacturer if item.match_type == "fuzzy_name_manufacturer" else None,
+                offer_manufacturer=item.raw_manufacturer,
+            ):
+                continue
+        else:
+            product_id = int(item.product_id or 0)
+            if not product_id and item.provisor_goods_id is not None:
+                product_id = int(product_id_by_goods_id.get(int(item.provisor_goods_id)) or 0)
+            if not product_id:
+                matched_sku = str(item.matched_sku or "").strip()
+                distributor_goods_id = str(item.distributor_goods_id or "").strip()
+                product_id = int(product_id_by_code.get(matched_sku) or product_id_by_code.get(distributor_goods_id) or 0)
         price = _as_decimal(item.distributor_price)
         if not identity or not product_id or price is None:
             continue
+        rebuilt_identities.add(identity)
         source_rows += 1
         display_names.setdefault(identity, _competitor_name(price_list))
         grouped[(identity, product_id)].append(price)
         source_counts[(identity, product_id)].add(int(price_list.id))
 
-    if not competitor_identities:
-        competitor_identities = {identity for identity, _product_id in grouped}
-    canonical_rows_deleted = 0
-    if competitor_identities:
-        canonical_rows_deleted = int(
-            db.execute(
-                delete(RegularCompetitorPricePercentile).where(
-                    RegularCompetitorPricePercentile.competitor_identity.in_(sorted(competitor_identities))
-                )
-            ).rowcount
-            or 0
+    competitor_identities = competitor_identities or rebuilt_identities
+    canonical_rows_deleted = int(db.execute(
+        delete(RegularCompetitorPricePercentile).where(
+            RegularCompetitorPricePercentile.competitor_identity.in_(sorted(competitor_identities))
         )
+    ).rowcount or 0)
 
     now = now_kz_naive()
     mappings: list[dict[str, Any]] = []
@@ -2752,6 +2769,44 @@ def _recalculate_regular_competitor_percentiles_python(
     )
     logger.info("[REGULAR_PERCENTILE_REBUILD] completed summary=%s", json.dumps(summary, ensure_ascii=False))
     return summary
+
+
+def _exclude_conflicting_regular_provisor_rows(db: Session) -> None:
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_regular_provisor_conflicts"))
+    db.execute(text(
+        "CREATE TEMP TABLE tmp_regular_provisor_conflicts (item_id integer PRIMARY KEY) ON COMMIT DROP"
+    ))
+    candidates = db.execute(text("""
+        SELECT r.item_id, p.name, r.offer_name, r.raw_name, r.distributor_name,
+               CASE WHEN r.is_fuzzy THEN extra.manufacturer END, r.offer_manufacturer
+        FROM tmp_regular_percentile_resolved r
+        JOIN products p ON p.id = r.product_id
+        LEFT JOIN product_extras extra ON extra.product_id = p.id
+        WHERE r.is_provisor
+        """).execution_options(yield_per=2048))
+    rejected = 0
+    with candidates:
+        for batch in candidates.partitions(2048):
+            ids = [
+                item_id for item_id, product_name, label, raw, distributor, manufacturer, offer_manufacturer in batch
+                if not provisor_offer_has_compatible_identity(
+                    product_name, label, raw, distributor,
+                    product_manufacturer=manufacturer, offer_manufacturer=offer_manufacturer,
+                )
+            ]
+            if ids:
+                db.execute(text("""
+                    INSERT INTO tmp_regular_provisor_conflicts (item_id)
+                    SELECT unnest(CAST(:ids AS integer[]))
+                    """), {"ids": ids})
+                rejected += len(ids)
+    if rejected:
+        db.execute(text("ANALYZE tmp_regular_provisor_conflicts"))
+        db.execute(text("""
+            UPDATE tmp_regular_percentile_resolved r SET product_id = NULL
+            FROM tmp_regular_provisor_conflicts conflict
+            WHERE conflict.item_id = r.item_id
+            """))
 
 
 def _recalculate_regular_competitor_percentiles_postgresql(
@@ -2866,14 +2921,32 @@ def _recalculate_regular_competitor_percentiles_postgresql(
             ).rowcount
             or 0
         )
-    result = db.execute(
+    item_columns = SimpleNamespace(**{
+        column.key: literal_column(f"i.{column.name}", type_=column.type)
+        for column in CompetitorPriceListItem.__table__.columns
+    })
+    provisor_resolution = provisor_materialization_product_expr(item_columns, allow_fallback=True).compile(
+        dialect=db.get_bind().dialect, compile_kwargs={"literal_binds": True},
+    )
+    resolved_product = (
+        f"CASE WHEN cpl.source_type = 'provisor' THEN {provisor_resolution} "
+        "ELSE coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) END"
+    )
+    # Share one eligibility decision between percentile values and source statistics.
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.tmp_regular_percentile_resolved"))
+    db.execute(
         text(
             f"""
-            WITH matched_prices AS (
-                SELECT
-                    src.competitor_identity AS competitor_identity,
-                    min(src.competitor_name) AS competitor_name,
-                    coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) AS product_id,
+            CREATE TEMP TABLE tmp_regular_percentile_resolved ON COMMIT DROP AS
+                SELECT src.competitor_identity, src.competitor_name,
+                    i.id AS item_id,
+                    cpl.source_type = 'provisor' AS is_provisor,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.name END AS offer_name,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.raw_name END AS raw_name,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.distributor_goods_name END AS distributor_name,
+                    cpl.source_type = 'provisor' AND i.match_type = 'fuzzy_name_manufacturer' AS is_fuzzy,
+                    CASE WHEN cpl.source_type = 'provisor' THEN i.raw_manufacturer END AS offer_manufacturer,
+                    CASE WHEN i.distributor_price > 0 THEN {resolved_product} END AS product_id,
                     i.price_list_id,
                     i.distributor_price::numeric AS distributor_price
                 FROM competitor_price_lists cpl
@@ -2909,12 +2982,14 @@ def _recalculate_regular_competitor_percentiles_postgresql(
                     ORDER BY p.id
                     LIMIT 1
                 ) p_distributor ON TRUE
-                WHERE i.distributor_price IS NOT NULL
-                  AND i.distributor_price > 0
-                  AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                GROUP BY src.competitor_identity, coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id), i.id, i.price_list_id, i.distributor_price
-            ),
-            calculated_arrays AS (
+            """
+        )
+    )
+    _exclude_conflicting_regular_provisor_rows(db)
+    result = db.execute(
+        text(
+            f"""
+            WITH calculated_arrays AS (
                 SELECT
                     competitor_identity,
                     min(competitor_name) AS competitor_name,
@@ -2925,7 +3000,8 @@ def _recalculate_regular_competitor_percentiles_postgresql(
                     max(distributor_price) AS max_price,
                     percentile_cont(ARRAY[0.10, 0.20, 0.30, 0.40, 0.60])
                         WITHIN GROUP (ORDER BY distributor_price) AS percentile_values
-                FROM matched_prices
+                FROM tmp_regular_percentile_resolved
+                WHERE product_id IS NOT NULL
                 GROUP BY competitor_identity, product_id
             )
             INSERT INTO {publication_table} (
@@ -3032,52 +3108,13 @@ def _recalculate_regular_competitor_percentiles_postgresql(
         text(
             """
             SELECT
-                src.competitor_identity,
-                count(DISTINCT src.price_list_id) AS physical_price_lists,
-                count(i.id) AS source_rows,
-                count(i.id) FILTER (
-                    WHERE i.distributor_price IS NOT NULL
-                      AND i.distributor_price > 0
-                      AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                ) AS matched_rows,
-                count(DISTINCT coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id)) FILTER (
-                    WHERE i.distributor_price IS NOT NULL
-                      AND i.distributor_price > 0
-                      AND coalesce(i.product_id, p_goods.id, p_sku.id, p_distributor.id) IS NOT NULL
-                ) AS products_grouped
-            FROM tmp_regular_percentile_sources src
-            JOIN competitor_price_list_items i ON i.price_list_id = src.price_list_id
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND i.provisor_goods_id IS NOT NULL
-                  AND p.provisor_goods_id = i.provisor_goods_id
-                ORDER BY p.id
-                LIMIT 1
-            ) p_goods ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND p_goods.id IS NULL
-                  AND nullif(i.matched_sku, '') IS NOT NULL
-                  AND p.code = nullif(i.matched_sku, '')
-                ORDER BY p.id
-                LIMIT 1
-            ) p_sku ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT p.id
-                FROM products p
-                WHERE i.product_id IS NULL
-                  AND p_goods.id IS NULL
-                  AND p_sku.id IS NULL
-                  AND nullif(i.distributor_goods_id, '') IS NOT NULL
-                  AND p.code = nullif(i.distributor_goods_id, '')
-                ORDER BY p.id
-                LIMIT 1
-            ) p_distributor ON TRUE
-            GROUP BY src.competitor_identity
+                competitor_identity,
+                count(DISTINCT price_list_id) AS physical_price_lists,
+                count(*) AS source_rows,
+                count(product_id) AS matched_rows,
+                count(DISTINCT product_id) AS products_grouped
+            FROM tmp_regular_percentile_resolved
+            GROUP BY competitor_identity
             """
         )
     ).all()

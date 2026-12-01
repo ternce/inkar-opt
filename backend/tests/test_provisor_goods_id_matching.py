@@ -1,13 +1,18 @@
+import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.db import Base
 from backend.app.models import (
     BranchStock,
+    CompetitorPrice,
     CompetitorPriceList,
     CompetitorPriceListItem,
     PriceFormat,
+    PriceFormatCompetitorAssignment,
     Product,
+    ProductExtra,
+    RegularCompetitorPricePercentile,
     ProductSubstituteMatch,
     SourceGoodsMatch,
 )
@@ -16,6 +21,7 @@ from backend.app.services.competitor_matching import (
     PROVISOR_REFERENCE_FILIAL_IDS,
     _sync_provisor_reference_mapping_from_items,
     _upsert_source_goods_match,
+    rebuild_competitor_prices_for_selected,
     rematch_price_list_items,
     rematch_price_list_items_by_product,
 )
@@ -41,6 +47,135 @@ def _product(db, *, code="SKU128", name="Reference Product"):
     db.add(product)
     db.flush()
     return product
+
+
+@pytest.mark.parametrize("rematch", [rematch_price_list_items, rematch_price_list_items_by_product])
+@pytest.mark.parametrize(("offer_name", "current_name", "current_manufacturer"), [
+    ("Furacilin 20 mg tablets N100", "Furacilin 20 mg tablets N10", "LEK"),
+    ("Furacilin 20 mg tablets N100", "Furacilin 10 mg tablets N100", "LEK"),
+    ("Furacilin 2% solution 10 ml", "Furacilin 1% solution 10 ml", "LEK"),
+    ("Furacilin 20 mg tablets N100", "Furacilin 20 mg capsules N100", "LEK"),
+    ("Furacilin 20 mg tablets N100", "Furacilin 20 mg tablets N100", "SANDOZ"),
+])
+def test_saved_97_percent_automatic_match_is_rejected_after_identity_change(
+    rematch, offer_name, current_name, current_manufacturer,
+):
+    with _session() as db:
+        pf = _price_format(db)
+        product = _product(db, code="1003879", name=offer_name)
+        source = _price_list(db, pf, source_key=159, filial_id=159)
+        offer = _item(
+            db, source, distributor_goods_id="SUP-10", goods_id=13029,
+            filial_id=159, name=product.name,
+        )
+        db.add(SourceGoodsMatch(
+            price_format_id=pf.id, source_type="provisor",
+            distributor_goods_id="SUP-10", goods_id=13029, product_id=product.id,
+            match_method="fuzzy_name_manufacturer", similarity_score=97,
+        ))
+        db.flush()
+        offer.raw_manufacturer = "LEK"
+        offer.product_id = product.id
+        offer.match_type = "fuzzy_name_manufacturer"
+        offer.match_score = 97
+        product.name = current_name
+        db.add(ProductExtra(product_id=product.id, manufacturer=current_manufacturer))
+        db.flush()
+
+        result = rematch(db=db, price_list=source)
+        db.refresh(offer)
+
+        assert offer.product_id is None
+        assert offer.match_score is None
+        assert result["matched"] == 0
+
+
+@pytest.mark.parametrize("rematch", [rematch_price_list_items, rematch_price_list_items_by_product])
+@pytest.mark.parametrize("manual", [False, True])
+def test_refresh_uses_fresh_fuzzy_score_and_preserves_manual_approval(rematch, manual):
+    with _session() as db:
+        pf = _price_format(db)
+        product = _product(db, name="Furacilin 20 mg tablets N100")
+        db.add(ProductExtra(product_id=product.id, manufacturer="LEK"))
+        source = _price_list(db, pf, source_key=159, filial_id=159)
+        offer = _item(db, source, distributor_goods_id="SUP-10", goods_id=13029,
+                      filial_id=159, name=product.name)
+        offer.raw_manufacturer = "LEK"
+        db.add(SourceGoodsMatch(
+            price_format_id=pf.id, source_type="provisor",
+            distributor_goods_id="SUP-10", goods_id=13029, product_id=product.id,
+            match_method="manual_approved" if manual else "fuzzy_name_manufacturer",
+            similarity_score=100 if manual else 97,
+        ))
+        db.flush()
+
+        rematch(db=db, price_list=source)
+        db.refresh(offer)
+
+        assert offer.product_id == product.id
+        assert offer.match_type == ("provisor_goods_id" if manual else "fuzzy_name_manufacturer")
+        assert offer.match_score == 100
+
+
+@pytest.mark.parametrize("rematch", [rematch_price_list_items, rematch_price_list_items_by_product])
+def test_manual_rejection_blocks_matching_owned_goods(rematch):
+    with _session() as db:
+        pf = _price_format(db)
+        product = _product(db, name="Furacilin 20 mg tablets N100")
+        product.provisor_goods_id = 13029
+        source = _price_list(db, pf, source_key=159, filial_id=159)
+        offer = _item(db, source, distributor_goods_id="SUP-10", goods_id=13029,
+                      filial_id=159, name=product.name)
+        offer.match_type = "manual_rejected"
+        db.flush()
+
+        rematch(db=db, price_list=source)
+        db.refresh(offer)
+
+        assert offer.product_id is None
+        assert offer.match_type == "manual_rejected"
+        assert offer.match_score is None
+
+
+@pytest.mark.parametrize("change", ["package", "manufacturer"])
+def test_regular_percentiles_drop_stale_provisor_price(change):
+    from backend.app.services.competitor_percentiles import recalculate_regular_competitor_percentiles
+
+    with _session() as db:
+        pf = _price_format(db)
+        product = _product(db, name="Furacilin 20 mg tablets N100")
+        extra = ProductExtra(product_id=product.id, manufacturer="LEK")
+        db.add(extra)
+        source = _price_list(db, pf, source_key=159, filial_id=159)
+        offer = _item(db, source, distributor_goods_id="SUP-10", goods_id=13029,
+                      filial_id=159, name=product.name)
+        offer.product_id = product.id
+        offer.match_type = "fuzzy_name_manufacturer"
+        offer.match_score = 97
+        offer.raw_manufacturer = "LEK"
+        db.add(PriceFormatCompetitorAssignment(price_format_id=pf.id, competitor_price_list_id=source.id))
+        db.flush()
+
+        physical_price = select(CompetitorPrice.id).where(CompetitorPrice.product_id == product.id)
+        rebuild_competitor_prices_for_selected(db=db, price_format_id=pf.id, allow_matching_cache=False)
+        assert db.scalar(physical_price) is not None
+        db.refresh(offer)
+
+        recalculate_regular_competitor_percentiles(db=db)
+        assert db.scalar(select(RegularCompetitorPricePercentile.id)) is not None
+
+        if change == "package":
+            product.name = "Furacilin 20 mg tablets N10"
+        else:
+            extra.manufacturer = "SANDOZ"
+        db.flush()
+        recalculate_regular_competitor_percentiles(db=db)
+
+        assert db.scalar(select(RegularCompetitorPricePercentile.id)) is None
+        assert offer.product_id == product.id
+
+        rebuild_competitor_prices_for_selected(db=db, price_format_id=pf.id, allow_matching_cache=False)
+        assert db.scalar(physical_price) is None
 
 
 def _price_list(db, pf, *, source_key, filial_id=None):
@@ -236,7 +371,7 @@ def test_reference_filial_sync_uses_batch_lookup_without_per_product_selects():
         db.refresh(product)
     assert [product.provisor_goods_id for product in products] == [9000, 9001, 9002]
     assert stats["updated_total"] == 3
-    assert len(statements) == 2
+    assert len(statements) == 4  # Source, product, and two batched ownership reads.
 
 
 def test_reference_filial_sync_skips_ambiguous_branch_stock_lookup():
@@ -356,7 +491,7 @@ def test_product_rebuild_matches_non_reference_filial_by_goods_id():
     assert stats["matchedByGoodsId"] >= 1
 
 
-def test_manual_goods_id_mapping_overrides_product_field_in_product_rebuild():
+def test_reference_sync_respects_existing_manual_goods_id_approval():
     db = _session()
     pf = _price_format(db)
     auto_product = _product(db, code="AUTO-SKU", name="Auto Product")
@@ -394,7 +529,7 @@ def test_manual_goods_id_mapping_overrides_product_field_in_product_rebuild():
 
     db.refresh(auto_product)
     db.refresh(target_item)
-    assert auto_product.provisor_goods_id == 888001
+    assert auto_product.provisor_goods_id is None
     assert target_item.product_id == manual_product.id
     assert target_item.match_type == "provisor_goods_id"
 

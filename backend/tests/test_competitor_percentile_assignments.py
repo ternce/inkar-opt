@@ -1230,6 +1230,7 @@ def test_ordinary_provisor_refresh_recalculates_global_regular_percentiles():
             CompetitorPriceListItem(
                 price_list_id=selected.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=100,
                 distributor_goods_id="SKU-1",
                 distributor_price=price,
@@ -1239,6 +1240,7 @@ def test_ordinary_provisor_refresh_recalculates_global_regular_percentiles():
         CompetitorPriceListItem(
             price_list_id=other.id,
             product_id=product.id,
+            name=product.name,
             provisor_goods_id=100,
             distributor_goods_id="SKU-1",
             distributor_price=Decimal("999"),
@@ -1290,8 +1292,8 @@ def test_regular_aliases_rebuild_from_union_and_delete_obsolete_rows():
     product = _product(db)
     actau = _price_list(db, pf, source_key="amanat:aktau", branch="Aktau", competitor="Аманат (Актау)")
     astana = _price_list(db, pf, source_key="amanat:astana", branch="Astana", competitor="Аманат (Астана)")
-    db.add(CompetitorPriceListItem(price_list_id=actau.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=astana.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(price_list_id=actau.id, product_id=product.id, name=product.name, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=astana.id, product_id=product.id, name=product.name, distributor_price=Decimal("200")))
     db.add(
         RegularCompetitorPricePercentile(
             competitor_identity="аманат(актау)",
@@ -1324,9 +1326,9 @@ def test_regular_rows_prefer_api_identity_over_stale_source_key():
     ak_product = _product(db, code="AK-1", goods_id=301)
     med = _price_list(db, pf, source_key="med:almaty", competitor="Медсервис (Алматы)")
     akniet = _price_list(db, pf, source_key="ak:aktau", competitor="Ак-Ниет (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_1.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_2.id, distributor_price=Decimal("200")))
-    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, distributor_price=Decimal("1")))
+    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_1.id, name=med_product_1.name, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product_2.id, name=med_product_2.name, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, name=ak_product.name, distributor_price=Decimal("1")))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[med.id, akniet.id])
     db.commit()
@@ -1354,8 +1356,8 @@ def test_regular_rows_prefer_competitor_over_stale_legacy_source_key():
     ak_product = _product(db, code="AK-ONLY", goods_id=402)
     med = _price_list(db, pf, source_key="med:astana", competitor="Медсервис (Астана)")
     akniet = _price_list(db, pf, source_key="ak:aktau", competitor="Ак-Ниет (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, distributor_price=Decimal("1")))
+    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=med_product.id, name=med_product.name, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=akniet.id, product_id=ak_product.id, name=ak_product.name, distributor_price=Decimal("1")))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[med.id, akniet.id])
     db.commit()
@@ -1430,7 +1432,7 @@ def test_regular_rebuild_deletes_actual_old_alias_identity_and_whitespace_varian
     pf = _format(db, code="DELALIAS")
     product = _product(db)
     med = _price_list(db, pf, source_key="med:kokshetau", competitor="Медсервис (Кокшетау)")
-    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=product.id, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=med.id, product_id=product.id, name=product.name, distributor_price=Decimal("100")))
     db.add(
         RegularCompetitorPricePercentile(
             competitor_identity="медсервис (кокшетау)",
@@ -1494,18 +1496,19 @@ def test_regular_competitor_percentiles_are_global_across_regions_and_lists():
             CompetitorPriceListItem(
                 price_list_id=price_list.id,
                 product_id=product.id,
+                name=product.name,
                 distributor_price=price,
             )
         )
     inactive = _price_list(db, pf_a, source_key="atamiras:inactive", branch="Inactive", competitor="Атамирас")
     inactive.last_refresh_status = "failed"
-    db.add(CompetitorPriceListItem(price_list_id=inactive.id, product_id=product.id, distributor_price=Decimal("1")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, distributor_price=Decimal("0")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, distributor_price=Decimal("-5")))
+    db.add(CompetitorPriceListItem(price_list_id=inactive.id, product_id=product.id, name=product.name, distributor_price=Decimal("1")))
+    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, name=product.name, distributor_price=Decimal("0")))
+    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=product.id, name=product.name, distributor_price=Decimal("-5")))
     db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=None, distributor_price=Decimal("777")))
     other_competitor = _price_list(db, pf_a, source_key="other:1", competitor="Other")
-    db.add(CompetitorPriceListItem(price_list_id=other_competitor.id, product_id=product.id, distributor_price=Decimal("10")))
-    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=other_product.id, distributor_price=Decimal("50")))
+    db.add(CompetitorPriceListItem(price_list_id=other_competitor.id, product_id=product.id, name=product.name, distributor_price=Decimal("10")))
+    db.add(CompetitorPriceListItem(price_list_id=lists[0].id, product_id=other_product.id, name=other_product.name, distributor_price=Decimal("50")))
     db.commit()
 
     summary = recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[lists[0].id])
@@ -1552,6 +1555,7 @@ def test_stofarm_average_price_percentiles_are_one_global_family_across_regional
             CompetitorPriceListItem(
                 price_list_id=price_list.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=777,
                 distributor_goods_id="777",
                 distributor_price=Decimal(price),
@@ -1618,8 +1622,8 @@ def test_regular_percentile_calculation_does_not_require_price_format_assignment
     product = _product(db)
     first = _price_list(db, pf, source_key="amanat:1", competitor="Amanat")
     second = _price_list(db, pf, source_key="amanat:2", competitor="Amanat")
-    db.add(CompetitorPriceListItem(price_list_id=first.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=second.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(price_list_id=first.id, product_id=product.id, name=product.name, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=second.id, product_id=product.id, name=product.name, distributor_price=Decimal("200")))
     db.commit()
 
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[first.id])
@@ -1644,7 +1648,7 @@ def test_two_price_formats_read_same_regular_global_dataset_at_different_percent
     _assign(db, pf_a, price_list)
     _assign(db, pf_b, price_list)
     for price in (Decimal("100"), Decimal("200"), Decimal("300")):
-        db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=price))
+        db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, name=product.name, distributor_price=price))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[price_list.id])
     db.flush()
@@ -1718,8 +1722,8 @@ def test_old_regular_alias_percentile_config_reads_canonical_global_dataset():
     pf = _format(db, code="OLDCFG")
     product = _product(db)
     price_list = _price_list(db, pf, source_key="amanat:aktau", competitor="Аманат (Актау)")
-    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=Decimal("100")))
-    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, distributor_price=Decimal("200")))
+    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, name=product.name, distributor_price=Decimal("100")))
+    db.add(CompetitorPriceListItem(price_list_id=price_list.id, product_id=product.id, name=product.name, distributor_price=Decimal("200")))
     db.commit()
     recalculate_percentiles_for_price_lists(db=db, competitor_price_list_ids=[price_list.id])
     db.flush()
@@ -2065,6 +2069,7 @@ def test_competitor_percentile_rows_survive_reload_only_for_active_matching_assi
             CompetitorPriceListItem(
                 price_list_id=price_list.id,
                 product_id=product.id,
+                name=product.name,
                 provisor_goods_id=100,
                 distributor_goods_id="SKU-1",
                 distributor_price=price,

@@ -67,3 +67,61 @@ def test_existing_worker_poller_invokes_one_bounded_cache_consumer(monkeypatch):
     assert calls[0]["session_factory"] is app_worker.SessionLocal
     assert calls[0]["worker_id"] == "worker-77:matching-cache"
     assert calls[0]["lease_seconds"] == 900
+
+def test_provisor_snapshot_contract_distinguishes_obsolete_matcher_and_stale_revisions():
+    from types import SimpleNamespace
+
+    import pytest
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from backend.app.db import Base
+    from backend.app.models import (
+        CompetitorMatchSnapshot,
+        CompetitorPriceList,
+        CompetitorSourcePublication,
+        CompetitorSourceVersion,
+    )
+    from backend.app.services.matching_cache.dependencies import build_dependency_vector
+    from backend.app.services.matching_cache.materialization import (
+        MatchingCacheConflict,
+        _resolve_source_snapshot,
+    )
+    from backend.app.timezone import now_kz_naive
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        source = CompetitorPriceList(source_type="provisor", source_key="159")
+        db.add(source)
+        db.flush()
+        published_at = now_kz_naive()
+        db.add(CompetitorSourceVersion(
+            id=1, competitor_price_list_id=source.id, generation=1,
+            content_sha256="a" * 64, matching_input_sha256="b" * 64,
+            status="published", published_at=published_at,
+        ))
+        db.flush()
+        db.add(CompetitorSourcePublication(
+            id=1, competitor_price_list_id=source.id, source_version_id=1,
+            status="published", published_at=published_at,
+        ))
+        vector = build_dependency_vector(db=db)
+        snapshot = CompetitorMatchSnapshot(
+            id=1, source_version_id=1, dependency_fingerprint=vector.fingerprint,
+            matcher_version="legacy-context-scoped-decisions-v5",
+            normalization_version=vector.normalization_version,
+            status="ready", ready_at=published_at,
+        )
+        db.add(snapshot)
+        db.flush()
+        lookup = dict(db=db, assigned_item=SimpleNamespace(price_list=source), vector=vector,
+                      expected_source_ids=(source.id,))
+
+        assert _resolve_source_snapshot(**lookup) is None
+
+        snapshot.matcher_version = vector.matcher_version
+        snapshot.dependency_fingerprint = "c" * 64
+        db.flush()
+        with pytest.raises(MatchingCacheConflict, match="dependency revision mismatch"):
+            _resolve_source_snapshot(**lookup)

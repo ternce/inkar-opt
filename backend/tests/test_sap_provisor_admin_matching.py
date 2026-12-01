@@ -9,7 +9,7 @@ from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -21,6 +21,7 @@ from backend.app.models import (
     BranchStock,
     CompetitorCodeMapping,
     Product,
+    SourceGoodsMatch,
     ProductExtra,
     ReferenceImportJob,
     ReferenceUpdateStatus,
@@ -79,6 +80,8 @@ def postgres_feature_sessions():
     ):
         table.create(engine)
     with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE price_formats (id SERIAL PRIMARY KEY)")
+        SourceGoodsMatch.__table__.create(connection)
         connection.exec_driver_sql(
             "CREATE TABLE competitor_price_lists (id SERIAL PRIMARY KEY, source_type VARCHAR(64) NOT NULL)"
         )
@@ -89,6 +92,7 @@ def postgres_feature_sessions():
                 price_list_id INTEGER NOT NULL,
                 product_id INTEGER,
                 provisor_goods_id BIGINT,
+                name TEXT,
                 distributor_goods_id TEXT,
                 normalized_name TEXT,
                 normalized_manufacturer TEXT,
@@ -496,11 +500,14 @@ def test_concurrent_admin_updates_for_one_goods_id_have_one_winner(tmp_path, mon
 
     goods_lock = threading.Lock()
 
-    def transaction_lock(db, _goods_id):
-        goods_lock.acquire()
-        event.listen(db, "after_commit", lambda _session: goods_lock.release(), once=True)
+    lock_owners = sap_provisor_matching.lock_primary_goods_owners
 
-    monkeypatch.setattr(sap_provisor_matching, "_lock_goods_identity", transaction_lock)
+    def transaction_lock(db, product_ids, goods_ids):
+        goods_lock.acquire()
+        db.info["test_goods_lock_held"] = True
+        return lock_owners(db, product_ids, goods_ids)
+
+    monkeypatch.setattr(sap_provisor_matching, "lock_primary_goods_owners", transaction_lock)
     barrier = threading.Barrier(2)
     successes: list[int] = []
     failures: list[str] = []
@@ -519,6 +526,9 @@ def test_concurrent_admin_updates_for_one_goods_id_have_one_winner(tmp_path, mon
             except ValueError as exc:
                 db.rollback()
                 failures.append(str(exc))
+            finally:
+                if db.info.pop("test_goods_lock_held", False):
+                    goods_lock.release()
 
     threads = [threading.Thread(target=confirm, args=(product_id,)) for product_id in product_ids]
     for thread in threads:
