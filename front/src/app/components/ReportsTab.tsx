@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckSquare, Download, Search, Square, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -118,7 +118,45 @@ const requestBody = (branchFilter: string, currentActivationDate: string, previo
   limit,
 });
 
+type PreviewRequest = {
+  url: string;
+  body: string;
+};
+
+type PreviewResult = {
+  request: PreviewRequest;
+  payload: ReportPayload | null;
+  error: string;
+};
+
 const contextId = (item: ReportContextOption) => String(item.priceFormat.id);
+
+const activationDatesFor = (item: ReportContextOption) =>
+  (item.availableActivationDates || item.priceLists.map((list) => list.activationDate)).filter(Boolean);
+
+const manualDatesKey = 'reports.manualDates';
+
+type SavedReportDates = {
+  branch: string;
+  current: string;
+  previous: string;
+  formatIds: string[];
+};
+
+const readSavedReportDates = (branch: string): SavedReportDates | null => {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(manualDatesKey) || 'null');
+    const isDate = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (saved?.branch === branch && isDate(saved.current) &&
+      (saved.previous === '' || (isDate(saved.previous) && saved.previous < saved.current)) &&
+      Array.isArray(saved.formatIds) && saved.formatIds.every((id: unknown) => typeof id === 'string')) {
+      return saved;
+    }
+  } catch {
+    // Reports still work when session storage is unavailable.
+  }
+  return null;
+};
 
 const formatActivationDate = (value: string) => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -148,13 +186,17 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
   const [selectedFormatIds, setSelectedFormatIds] = useState<string[]>([]);
   const [appliedContexts, setAppliedContexts] = useState<AppliedContext[]>([]);
   const [contextsBranch, setContextsBranch] = useState('');
-  const [payload, setPayload] = useState<ReportPayload | null>(null);
+  const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
   const [q, setQ] = useState('');
   const [page, setPage] = useState(1);
   const [isLoadingContexts, setIsLoadingContexts] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [error, setError] = useState('');
+  const dateSelection = useRef<{
+    branch: string;
+    edited: boolean;
+    restore: SavedReportDates | null;
+  } | null>(null);
   const limit = 100;
 
   const branchOptions = useMemo(
@@ -177,8 +219,7 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
   const availableActivationDates = useMemo(() => {
     const selected = contextOptions.filter((item) => selectedFormatIds.includes(contextId(item)));
     const source = selected.length ? selected : contextOptions;
-    return Array.from(new Set(source.flatMap((item) => item.availableActivationDates || item.latestPriceListsByActivationDate?.map((priceList) => priceList.activationDate) || [])))
-      .filter(Boolean)
+    return Array.from(new Set(source.flatMap(activationDatesFor)))
       .sort()
       .reverse();
   }, [contextOptions, selectedFormatIds]);
@@ -191,6 +232,19 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
     () => contextsBranch === branchFilter && appliedContexts.every((item) => contextOptions.some((option) => contextId(option) === String(item.priceFormatId))),
     [appliedContexts, branchFilter, contextOptions, contextsBranch]
   );
+
+  // Keep the descriptor stable across renders, including while the query is debounced.
+  // A new descriptor also distinguishes repeated requests with the same parameters.
+  const previewRequest = useMemo<PreviewRequest | null>(() => {
+    if (isLoadingContexts || !branchFilter || !appliedCurrentActivationDate || !appliedContexts.length || !contextsReady) return null;
+    return {
+      url: `/api/reports/${endpointFor(activeTab)}/query`,
+      body: JSON.stringify(requestBody(branchFilter, appliedCurrentActivationDate, appliedPreviousActivationDate, appliedContexts, q, page, limit)),
+    };
+  }, [activeTab, appliedCurrentActivationDate, appliedPreviousActivationDate, appliedContexts, branchFilter, contextsReady, isLoadingContexts, page, q, limit]);
+  const currentPreview = previewResult?.request === previewRequest ? previewResult : null;
+  const payload = currentPreview?.payload;
+  const isLoading = previewRequest !== null && currentPreview === null;
 
   const quickContextLabels = useMemo(() => {
     const labels = new Map<string, string>();
@@ -225,13 +279,29 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
   }, [branch]);
 
   useEffect(() => {
-    setContextOptions([]);
-    setSelectedFormatIds([]);
-    setAppliedContexts([]);
-    setContextsBranch('');
-    setPayload(null);
-    setPage(1);
-    if (!branchFilter) {
+    const prior = dateSelection.current;
+    if (!prior || prior.branch !== branchFilter) {
+      if (prior) {
+        try {
+          sessionStorage.removeItem(manualDatesKey);
+        } catch {
+          // A branch change can still reset the in-memory selection.
+        }
+      }
+      dateSelection.current = { branch: branchFilter, edited: false, restore: prior ? null : readSavedReportDates(branchFilter) };
+      setContextOptions([]);
+      setSelectedFormatIds([]);
+      setAppliedContexts([]);
+      setDraftCurrentActivationDate('');
+      setDraftPreviousActivationDate('');
+      setAppliedCurrentActivationDate('');
+      setAppliedPreviousActivationDate('');
+      setContextsBranch('');
+      setPreviewResult(null);
+      setPage(1);
+    }
+    const selection = dateSelection.current;
+    if (!selection || !branchFilter) {
       setIsLoadingContexts(false);
       return;
     }
@@ -239,7 +309,6 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
     const loadContexts = async () => {
       setError('');
       setIsLoadingContexts(true);
-      setPayload(null);
       const res = await fetch(`/api/reports/contexts?branch=${encodeURIComponent(branchFilter)}`, { signal: controller.signal });
       const text = await res.text();
       const data = parseJsonOrNull(text);
@@ -249,14 +318,31 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
       setContextOptions(rows);
       setContextsBranch(branchFilter);
 
-      const dates = Array.from(new Set(rows.flatMap((row) => row.availableActivationDates || row.priceLists.map((item) => item.activationDate)).filter(Boolean))).sort().reverse();
-      const targetDate = dates.includes(appliedCurrentActivationDate) ? appliedCurrentActivationDate : dates[0] || '';
-      const rowsForDate = rows.filter((row) => row.priceLists.some((item) => item.activationDate === targetDate));
-      const idsWithLists = rowsForDate.map((row) => String(row.priceFormat.id));
-      const preferred = rowsForDate.find((row) => row.priceFormat.code === selectedFormatCode);
-      const defaultIds = preferred ? [String(preferred.priceFormat.id), ...idsWithLists.filter((id) => id !== String(preferred.priceFormat.id))] : idsWithLists;
-      const selectedDates = Array.from(new Set(rowsForDate.flatMap((row) => row.availableActivationDates || row.priceLists.map((item) => item.activationDate)).filter(Boolean))).sort().reverse();
-      const previousDate = selectedDates.find((dateValue) => dateValue < targetDate) || '';
+      if (selection.edited) return;
+      const saved = selection.restore;
+      selection.restore = null;
+      const restoredIds = saved?.formatIds.filter((id) => rows.some((row) => contextId(row) === id)) || [];
+      if (saved && restoredIds.length) {
+        selection.edited = true;
+        setDraftCurrentActivationDate(saved.current);
+        setDraftPreviousActivationDate(saved.previous);
+        setAppliedCurrentActivationDate(saved.current);
+        setAppliedPreviousActivationDate(saved.previous);
+        setSelectedFormatIds(restoredIds);
+        setAppliedContexts(restoredIds.map((priceFormatId) => ({ priceFormatId })));
+        return;
+      }
+
+      const datedRows = rows.filter((row) => activationDatesFor(row).length);
+      const dates = [...new Set(datedRows.flatMap(activationDatesFor))].sort().reverse();
+      const commonDates = dates.filter((value) => datedRows.every((row) => activationDatesFor(row).includes(value)));
+      // When all formats have no date in common, start with those on the newest available date.
+      const targetDate = commonDates[0] || dates[0] || '';
+      const defaultRows = datedRows.filter((row) => activationDatesFor(row).includes(targetDate));
+      const ids = defaultRows.map(contextId);
+      const preferred = defaultRows.find((row) => row.priceFormat.code === selectedFormatCode);
+      const defaultIds = preferred ? [contextId(preferred), ...ids.filter((id) => id !== contextId(preferred))] : ids;
+      const previousDate = dates.find((value) => value < targetDate && defaultRows.every((row) => activationDatesFor(row).includes(value))) || '';
       setDraftCurrentActivationDate(targetDate);
       setDraftPreviousActivationDate(previousDate);
       setAppliedCurrentActivationDate(targetDate);
@@ -267,7 +353,7 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
     };
     loadContexts()
       .catch((err) => {
-        if (err?.name !== 'AbortError') setError(err?.message || 'Не удалось загрузить параметры отчёта');
+        if (!controller.signal.aborted && err?.name !== 'AbortError') setError(err?.message || 'Не удалось загрузить параметры отчёта');
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoadingContexts(false);
@@ -276,39 +362,33 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
   }, [branchFilter, selectedFormatCode]);
 
   useEffect(() => {
-    if (isLoadingContexts || !branchFilter || !appliedCurrentActivationDate || !appliedContexts.length || !contextsReady) {
-      setPayload(null);
-      return;
-    }
+    if (!previewRequest) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      const loadReport = async () => {
-        setIsLoading(true);
-        setError('');
-        try {
-          const res = await fetch(`/api/reports/${endpointFor(activeTab)}/query`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody(branchFilter, appliedCurrentActivationDate, appliedPreviousActivationDate, appliedContexts, q, page, limit)),
-            signal: controller.signal,
-          });
-          const text = await res.text();
-          const data = parseJsonOrNull(text);
-          if (!res.ok) throw new Error(data?.detail || text || 'Не удалось загрузить отчёт');
-          setPayload(data);
-        } finally {
-          setIsLoading(false);
+    const timer = window.setTimeout(async () => {
+      setError('');
+      try {
+        const res = await fetch(previewRequest.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: previewRequest.body,
+          signal: controller.signal,
+        });
+        const text = await res.text();
+        if (controller.signal.aborted) return;
+        const data = parseJsonOrNull(text);
+        if (!res.ok) throw new Error(data?.detail || text || 'Не удалось загрузить отчёт');
+        setPreviewResult({ request: previewRequest, payload: data, error: '' });
+      } catch (err: any) {
+        if (!controller.signal.aborted) {
+          setPreviewResult({ request: previewRequest, payload: null, error: err?.message || 'Не удалось загрузить отчёт' });
         }
-      };
-      loadReport().catch((err) => {
-        if (err?.name !== 'AbortError') setError(err?.message || 'Не удалось загрузить отчёт');
-      });
+      }
     }, 250);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeTab, appliedCurrentActivationDate, appliedPreviousActivationDate, appliedContexts, branchFilter, contextsReady, isLoadingContexts, page, q]);
+  }, [previewRequest]);
 
   useEffect(() => {
     setPage(1);
@@ -316,6 +396,17 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
 
   const applySelection = () => {
     if (!draftCurrentActivationDate || invalidDatePair) return;
+    if (dateSelection.current) dateSelection.current.edited = true;
+    try {
+      sessionStorage.setItem(manualDatesKey, JSON.stringify({
+        branch: branchFilter,
+        current: draftCurrentActivationDate,
+        previous: draftPreviousActivationDate,
+        formatIds: selectedFormatIds,
+      }));
+    } catch {
+      // The applied selection is still available in memory.
+    }
     setAppliedContexts(selectedContexts);
     setAppliedCurrentActivationDate(draftCurrentActivationDate);
     setAppliedPreviousActivationDate(draftPreviousActivationDate);
@@ -323,10 +414,16 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
   };
 
   const changeCurrentActivationDate = (value: string) => {
+    if (dateSelection.current) dateSelection.current.edited = true;
     setDraftCurrentActivationDate(value);
     if (draftPreviousActivationDate && draftPreviousActivationDate >= value) {
       setDraftPreviousActivationDate(availableActivationDates.find((dateValue) => dateValue < value) || '');
     }
+  };
+
+  const changePreviousActivationDate = (value: string) => {
+    if (dateSelection.current) dateSelection.current.edited = true;
+    setDraftPreviousActivationDate(value);
   };
 
   const exportExcel = async () => {
@@ -401,8 +498,8 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
             <div className="reports-date-pair">
               <label className="reports-field">
                 <span>Предыдущая дата</span>
-                <Select value={draftPreviousActivationDate} onValueChange={setDraftPreviousActivationDate}>
-                  <SelectTrigger><SelectValue placeholder="Предыдущая дата" /></SelectTrigger>
+                <Select value={draftPreviousActivationDate} onValueChange={changePreviousActivationDate}>
+                  <SelectTrigger><SelectValue placeholder="Предыдущая дата">{formatActivationDate(draftPreviousActivationDate) || undefined}</SelectValue></SelectTrigger>
                   <SelectContent>
                     {availableActivationDates.filter((dateValue) => !draftCurrentActivationDate || dateValue < draftCurrentActivationDate).map((dateValue) => (
                       <SelectItem key={dateValue} value={dateValue}>{formatActivationDate(dateValue)}</SelectItem>
@@ -414,7 +511,7 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
               <label className="reports-field">
                 <span>Текущая дата</span>
                 <Select value={draftCurrentActivationDate} onValueChange={changeCurrentActivationDate}>
-                  <SelectTrigger><SelectValue placeholder="Текущая дата" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder="Текущая дата">{formatActivationDate(draftCurrentActivationDate) || undefined}</SelectValue></SelectTrigger>
                   <SelectContent>
                     {availableActivationDates.map((dateValue) => (
                       <SelectItem key={dateValue} value={dateValue}>{formatActivationDate(dateValue)}</SelectItem>
@@ -509,7 +606,7 @@ export function ReportsTab({ branch, selectedFormatCode, priceFormats }: Reports
         </section>
       ) : null}
 
-      {error ? <div className="dashboard-alert">{error}</div> : null}
+      {error || currentPreview?.error ? <div className="dashboard-alert">{error || currentPreview?.error}</div> : null}
 
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as ReportType)} className="w-full">
         <TabsList className="w-full justify-start border-b border-gray-200 rounded-none h-auto p-0 bg-transparent">
