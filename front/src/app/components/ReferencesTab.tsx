@@ -6,6 +6,7 @@ import { Checkbox } from './ui/checkbox';
 import { Input } from './ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import { ReferenceProducts } from './ReferenceProducts';
 
 type ReferenceType = {
   code: string;
@@ -128,7 +129,7 @@ const parseBranchIds = (value: string) => {
 
 const isTemplateSupported = (type: string) => type !== 'rating_global' && type !== 'rating_local';
 
-export function ReferencesTab({ isReadOnly = false }: { isReadOnly?: boolean }) {
+export function ReferencesTab({ isReadOnly = false, canCreateProducts = false }: { isReadOnly?: boolean; canCreateProducts?: boolean }) {
   const [types, setTypes] = useState<ReferenceType[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [matrix, setMatrix] = useState<ReadinessMatrix>({ columns: [], rows: [] });
@@ -429,7 +430,7 @@ export function ReferencesTab({ isReadOnly = false }: { isReadOnly?: boolean }) 
       ) : null}
 
       <Tabs defaultValue="upload" className="w-full">
-        <TabsList className="h-auto w-full justify-start rounded-none border-b border-gray-200 bg-transparent p-0">
+        <TabsList className="h-auto w-full flex-wrap justify-start rounded-none border-b border-gray-200 bg-transparent p-0">
           <TabsTrigger value="upload" className="rounded-none border-b border-transparent px-4 py-2 data-[state=active]:border-blue-600 data-[state=active]:bg-transparent data-[state=active]:text-blue-700 data-[state=active]:shadow-none">
             Загрузка данных
           </TabsTrigger>
@@ -439,7 +440,14 @@ export function ReferencesTab({ isReadOnly = false }: { isReadOnly?: boolean }) 
           <TabsTrigger value="history" className="rounded-none border-b border-transparent px-4 py-2 data-[state=active]:border-blue-600 data-[state=active]:bg-transparent data-[state=active]:text-blue-700 data-[state=active]:shadow-none">
             История загрузок
           </TabsTrigger>
+          <TabsTrigger value="products" className="rounded-none border-b border-transparent px-4 py-2 data-[state=active]:border-blue-600 data-[state=active]:bg-transparent data-[state=active]:text-blue-700 data-[state=active]:shadow-none">
+            Товары
+          </TabsTrigger>
         </TabsList>
+
+        <TabsContent value="products" className="m-0 pt-4">
+          <ReferenceProducts canCreate={canCreateProducts && !isReadOnly} />
+        </TabsContent>
 
         <TabsContent value="upload" className="m-0 pt-4">
           <div className="grid grid-cols-1 gap-4">

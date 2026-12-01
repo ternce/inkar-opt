@@ -469,7 +469,7 @@ export default function App() {
       case 'pricing':
         return <PricingRulesTab formatCode={selectedFormat.code} initialTab={pricingInitialTab} onNavigate={openSection} />;
       case 'references':
-        return <ReferencesTab isReadOnly={Boolean(currentUser?.isReadOnly)} />;
+        return <ReferencesTab isReadOnly={Boolean(currentUser?.isReadOnly)} canCreateProducts={currentUser?.role === 'admin'} />;
       case 'competitor-domain':
         return <CompetitorsTab formatCode={selectedFormat.code} branch={selectedBranch} currentUser={currentUser} />;
       case 'vidman-review':

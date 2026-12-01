@@ -29,11 +29,12 @@ from ...models import (
 from ..competitor_assignments import get_assigned_competitor_price_lists
 from ..competitor_read_models import matched_positive_item_filter
 from ..provisor_goods import ProvisorGoodsCandidate
+from ..product_dictionary_matching import CATALOG_PREFIX
 from ..references.types import canonical_branch_id
 from ...timezone import now_kz_naive
 
 from ..provisor_identity import (
-    UNKNOWN_GOODS_IDS, identifying_goods_id, identity_in, row_mapping_key, row_mapping_key_for_item,
+    ROW_PREFIX, UNKNOWN_GOODS_IDS, identifying_goods_id, identity_in, row_mapping_key, row_mapping_key_for_item,
 )
 logger = logging.getLogger(__name__)
 
@@ -1660,6 +1661,7 @@ def _product_catalog_source_candidates_for_products(
     products: list[tuple[Product, ProductExtra | None]],
     platforms: list[str],
     assigned_ids: list[int] | None = None,
+    dictionary: bool = False,
     limit_per_product: int = PRODUCT_CATALOG_CANDIDATE_LIMIT,
 ) -> dict[int, list[dict]]:
     from ..competitor_matching import _manufacturer_match, normalize_manufacturer_text, parse_drug_structure
@@ -1672,7 +1674,7 @@ def _product_catalog_source_candidates_for_products(
     product_goods_ids = {
         int(product.id): int(product.provisor_goods_id)
         for product, _extra in products
-        if "provisor" in platforms and product.provisor_goods_id is not None
+        if not dictionary and "provisor" in platforms and product.provisor_goods_id is not None
     }
     if product_goods_ids:
         exact_stmt = (
@@ -1736,6 +1738,10 @@ def _product_catalog_source_candidates_for_products(
         rows = db.execute(source_stmt).mappings().all()
         remaining_source_query_rows = max(0, remaining_source_query_rows - len(rows))
         payloads = [_candidate_source_payload(row) for row in rows]
+        if dictionary:
+            for payload in payloads:
+                # Keep equally numbered offers from different price lists separate.
+                payload["sourceMatchKey"] = f"provisor:item:{payload['itemId']}"
         source_cache_by_token[token] = payloads
         return payloads
 
@@ -1772,7 +1778,7 @@ def _product_catalog_source_candidates_for_products(
         if source.get("sourceMatchKey")
     }
     excluded_keys: set[str] = set()
-    if existing_keys:
+    if existing_keys and not dictionary:
         for row in db.execute(
             select(CompetitorCodeMapping)
             .where(CompetitorCodeMapping.platform.in_(platforms))
@@ -2263,6 +2269,7 @@ def product_catalog_candidates_for_product(
     product_id: int,
     platform: str = "all",
     format_code: str = "",
+    dictionary: bool = False,
     limit: int = PRODUCT_CATALOG_CANDIDATE_LIMIT,
 ) -> list[dict]:
     platforms = _product_catalog_platforms(platform)
@@ -2291,6 +2298,7 @@ def product_catalog_candidates_for_product(
         platforms=platforms,
         assigned_ids=assigned_ids,
         limit_per_product=limit,
+        dictionary=dictionary,
     )
     return candidates.get(int(product.id), [])
 
@@ -2735,8 +2743,11 @@ def apply_mapping_to_matching_items(
         match_goods = re.fullmatch(r"provisor:(\d+)", str(mapping.source_match_key or ""))
         if external_key.isdigit() and match_goods and int(external_key) != int(match_goods.group(1)):
             raise ValueError("conflicting Provisor goodsId values in source identity")
-    row_match = re.match(r"^provisor:row:v2:(\d+):(\d+):", str(mapping.source_match_key or ""))
-    if platform == "provisor" and row_match:
+    key = str(mapping.source_match_key or "")
+    if platform == "provisor" and key.startswith(CATALOG_PREFIX):
+        return 0
+    row_match = re.match(rf"^{ROW_PREFIX}(\d+):(\d+):", key) if platform == "provisor" else None
+    if row_match:
         price_list_id, item_id = map(int, row_match.groups())
         identity_condition = and_(
             item.price_list_id == price_list_id, item.id == item_id,
@@ -2782,6 +2793,13 @@ def apply_mapping_to_matching_items(
         select(CompetitorPriceList.id).where(CompetitorPriceList.source_type == platform)
     )
     is_mapping = not clear and product is not None and mapping.status == "mapped"
+    if is_mapping and row_match:
+        row_identity = db.execute(select(item.provisor_goods_id, item.name).where(source_scope, identity_condition)).one_or_none()
+        scoped_goods_id = identifying_goods_id(*row_identity) if row_identity is not None else None
+        if scoped_goods_id is not None:
+            owners = _primary_owners(db, {scoped_goods_id})
+            if scoped_goods_id in owners and owners[scoped_goods_id] != product.id:
+                raise ValueError("Provisor Goods ID belongs to another SAP product")
     if is_mapping and platform == "provisor" and goods_id is not None:
         primary_owners = db.scalars(select(Product.id).where(Product.provisor_goods_id == goods_id).limit(2)).all()
         if primary_owners and primary_owners != [product.id]:
@@ -2809,6 +2827,10 @@ def apply_mapping_to_matching_items(
             "matched_sku": "",
             "match_score": None,
         }
+
+    if row_match and clear:
+        identity_condition = and_(identity_condition, item.match_key == key)
+        values["match_key"] = ""
 
     changed_checks = [
         item.product_id.is_distinct_from(values["product_id"]),
@@ -2937,13 +2959,28 @@ def apply_manual_mappings_to_items(*, db: Session, price_list: CompetitorPriceLi
         ).scalars().all()
     }
     goods_owners = {}
+    has_scoped = False
     if price_list.source_type == "provisor":
-        goods_owners = _primary_owners(db, {
+        scoped = db.scalars(select(CompetitorCodeMapping).where(
+            CompetitorCodeMapping.platform == "provisor",
+            CompetitorCodeMapping.source_match_key.startswith(f"{ROW_PREFIX}{price_list.id}:"),
+            CompetitorCodeMapping.status.in_(("mapped", "rejected")),
+        ))
+        mappings.update((row.source_match_key, row) for row in scoped)
+        has_scoped = any(key.startswith(ROW_PREFIX) for key in mappings)
+        goods_ids = {
             goods_id
             for key, mapping in mappings.items()
             if mapping.status == "mapped" and mapping.our_product_id is not None
             if (goods_id := provisor_goods_id_from_mapping_keys(source_match_key_value=key)) is not None
-        })
+        }
+        if has_scoped:
+            goods_ids.update(
+                goods_id for item in items
+                if (goods_id := identifying_goods_id(item.provisor_goods_id, item.name)) is not None
+                and row_mapping_key_for_item(item) in mappings
+            )
+        goods_owners = _primary_owners(db, goods_ids)
     products = {}
     product_ids = [row.our_product_id for row in mappings.values() if row.status == "mapped" and row.our_product_id]
     if product_ids:
@@ -2956,7 +2993,8 @@ def apply_manual_mappings_to_items(*, db: Session, price_list: CompetitorPriceLi
     product_ids_applied: set[int] = set()
     item_ids_applied: set[int] = set()
     for item, key in zip(items, keys, strict=True):
-        mapping = mappings.get(key)
+        scoped_mapping = mappings.get(row_mapping_key_for_item(item)) if has_scoped else None
+        mapping = scoped_mapping or mappings.get(key)
         if mapping is None:
             continue
         if mapping.status == "rejected":
@@ -2978,6 +3016,8 @@ def apply_manual_mappings_to_items(*, db: Session, price_list: CompetitorPriceLi
         item.product_id = product.id
         item.matched_sku = product.code
         item.match_type = "manual_code_mapping"
+        if scoped_mapping is not None:
+            item.match_key = scoped_mapping.source_match_key
         item.match_score = mapping.confidence or 100
         applied += 1
         product_ids_applied.add(int(product.id))

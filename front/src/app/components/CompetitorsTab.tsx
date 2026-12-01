@@ -1716,28 +1716,41 @@ export function CompetitorsTab({ formatCode, branch, currentUser }: Props) {
     setIsLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/competitors/code-mappings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          productCatalogPayload || {
-            platform: candidate.platform === 'vidman' || candidate.platform === 'provisor' ? candidate.platform : rowPlatformForMapping(selectedRow),
-            status: 'mapped',
-            itemId: candidate.itemId,
-            sourceExternalKey: candidate.sourceExternalKey,
-            sourceMatchKey: candidate.sourceMatchKey,
-            sourceName: candidate.sourceName,
-            sourceManufacturer: candidate.sourceManufacturer,
-            sourceDosageForm: candidate.sourceDosageForm,
-            sourceNormalizedName: candidate.sourceNormalizedName,
-            ourProductId: productId,
-            confidence: candidate.confidence || 100,
-          },
-        ),
-      });
-      const text = await res.text();
-      const data = parseJsonOrNull(text);
-      if (!res.ok) throw new Error(data?.detail || text || 'Не удалось сохранить сопоставление');
+      const mappingPayload =
+        productCatalogPayload || {
+          platform: candidate.platform === 'vidman' || candidate.platform === 'provisor' ? candidate.platform : rowPlatformForMapping(selectedRow),
+          status: 'mapped',
+          itemId: candidate.itemId,
+          sourceExternalKey: candidate.sourceExternalKey,
+          sourceMatchKey: candidate.sourceMatchKey,
+          sourceName: candidate.sourceName,
+          sourceManufacturer: candidate.sourceManufacturer,
+          sourceDosageForm: candidate.sourceDosageForm,
+          sourceNormalizedName: candidate.sourceNormalizedName,
+          ourProductId: productId,
+          confidence: candidate.confidence || 100,
+        };
+      const submit = async (transfer?: { transferFromProductId: number; goodsId: string }) => {
+        const res = await fetch('/api/competitors/code-mappings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(transfer ? {
+            ...mappingPayload,
+            sourceMatchKey: `provisor:${transfer.goodsId}`,
+            transferFromProductId: transfer.transferFromProductId,
+          } : mappingPayload),
+        });
+        const text = await res.text();
+        return { res, text, detail: parseJsonOrNull(text)?.detail };
+      };
+      let result = await submit();
+      const transfer = result.detail;
+      if (result.res.status === 409 && currentUser.role === 'admin' &&
+          Number.isInteger(transfer?.transferFromProductId)) {
+        if (!window.confirm(`Перенести Goods ID ${transfer.goodsId} с SKU ${transfer.ownerSku} на SKU ${transfer.targetSku}?`)) return;
+        result = await submit(transfer);
+      }
+      if (!result.res.ok) throw new Error(result.detail?.message || result.detail || result.text || 'Не удалось сохранить сопоставление');
       setSelectedRow(null);
       setSelectedCandidate(null);
       setSelectedProduct(null);

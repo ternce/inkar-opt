@@ -3,13 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 import logging
 
+import pytest
+
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app import main
+from backend.tests.test_matching_cache_foundation_postgres import pg_engine
 from backend.app.deps import get_current_user
 from backend.app.models import (
     AppUser,
@@ -24,6 +27,7 @@ from backend.app.models import (
     PriceList,
     Product,
     ProductExtra,
+    SourceGoodsMatch,
 )
 from backend.app.services.competitors import code_mappings as code_mappings_service
 from backend.app.main import create_competitor_code_mapping, unmap_competitor_code_mapping
@@ -898,7 +902,21 @@ def test_provisor_mapping_preserves_items_count_and_does_not_double_count_positi
     assert price_list.matched_positive_items_count == 1
 
     remap_payload = {**payload, "ourProductId": replacement_product.id}
-    remapped = create_competitor_code_mapping(remap_payload, db, _admin())
+    with pytest.raises(HTTPException) as conflict:
+        create_competitor_code_mapping(remap_payload, db, _admin())
+    assert conflict.value.status_code == 409
+    assert conflict.value.detail["transferFromProductId"] == product.id
+    db.rollback()
+
+    transfer_payload = {**remap_payload, "transferFromProductId": product.id}
+    remapped = create_competitor_code_mapping(transfer_payload, db, _admin())
+    assert product.provisor_goods_id is None
+    assert replacement_product.provisor_goods_id == 515151
+    with pytest.raises(HTTPException) as replay:
+        create_competitor_code_mapping(transfer_payload, db, _admin())
+    assert replay.value.status_code == 409
+    assert product.provisor_goods_id is None
+    assert replacement_product.provisor_goods_id == 515151
     db.refresh(price_list)
     assert remapped["touchedItems"] == 3
     assert price_list.items_count == 73
@@ -915,6 +933,93 @@ def test_provisor_mapping_preserves_items_count_and_does_not_double_count_positi
     assert second["touchedItems"] == 0
     assert price_list.items_count == 73
     assert price_list.matched_positive_items_count == 1
+
+
+def _prepare_provisor_transfer(db):
+    owner = _product(db, "TRANSFER-OLD", "Original")
+    target = _product(db, "TRANSFER-NEW", "Replacement")
+    other = _product(db, "TRANSFER-OTHER", "Other")
+    pf = _price_format(db, "TRANSFER")
+    price_list = _price_list(db, pf, source_key="transfer", price_date=date(2026, 1, 1))
+    item = _item(db, price_list, 969696, name="Transfer item")
+    payload = {
+        "platform": "provisor", "status": "mapped",
+        "sourceExternalKey": "969696", "sourceMatchKey": "provisor:969696",
+        "sourceName": "Transfer item", "ourProductId": owner.id,
+    }
+    create_competitor_code_mapping(payload, db, _admin())
+    return {**payload, "ourProductId": target.id, "transferFromProductId": owner.id}, other.id, item.id
+
+
+@pytest.mark.parametrize("case", ["unauthorized", "stale", "legacy_conflict", "apply_failure"])
+def test_provisor_transfer_failure_preserves_ownership(case, monkeypatch):
+    with _session() as db:
+        payload, other_id, item_id = _prepare_provisor_transfer(db)
+        owner_id = payload["transferFromProductId"]
+        target_id = payload["ourProductId"]
+        user = _admin()
+        expected = 409
+        if case == "unauthorized":
+            user = AppUser(username="manager", role="pricing_manager", is_active=True)
+            expected = 403
+        elif case == "stale":
+            payload["transferFromProductId"] = other_id
+        elif case == "legacy_conflict":
+            db.add(SourceGoodsMatch(
+                source_type="provisor", goods_id=969696, distributor_goods_id="969696",
+                product_id=owner_id, match_method="manual_approved",
+            ))
+            db.commit()
+        else:
+            update_items = main.apply_mapping_to_matching_items
+
+            def fail_after_update(**kwargs):
+                assert update_items(**kwargs) == 1
+                raise ValueError("Injected failure after price-list update")
+
+            monkeypatch.setattr(main, "apply_mapping_to_matching_items", fail_after_update)
+            expected = 422
+
+        with pytest.raises(HTTPException) as error:
+            create_competitor_code_mapping(payload, db, user)
+        assert error.value.status_code == expected
+        assert db.get(Product, owner_id).provisor_goods_id == 969696
+        assert db.get(Product, target_id).provisor_goods_id is None
+        assert db.get(CompetitorPriceListItem, item_id).product_id == owner_id
+        assert db.scalars(select(CompetitorCodeMapping)).one().our_product_id == owner_id
+        if case == "legacy_conflict":
+            assert db.scalars(select(SourceGoodsMatch)).one().product_id == owner_id
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+def test_concurrent_provisor_transfers_have_one_winner(dialect, request, tmp_path):
+    if dialect == "postgresql":
+        engine = request.getfixturevalue("pg_engine")
+    else:
+        engine = create_engine(f"sqlite:///{tmp_path / 'transfer.sqlite3'}")
+        Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        payload, other_id, item_id = _prepare_provisor_transfer(db)
+
+    ready = Barrier(2)
+
+    def transfer(target_id):
+        with Session(engine) as db:
+            ready.wait(timeout=10)
+            try:
+                create_competitor_code_mapping({**payload, "ourProductId": target_id}, db, _admin())
+                return 200, target_id
+            except HTTPException as exc:
+                return exc.status_code, target_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(transfer, [payload["ourProductId"], other_id]))
+    assert [status for status, _ in results] == [200, 409]
+    winner = results[0][1]
+    with Session(engine) as db:
+        assert db.scalars(select(Product.id).where(Product.provisor_goods_id == 969696)).one() == winner
+        assert db.get(CompetitorPriceListItem, item_id).product_id == winner
+        assert db.scalars(select(CompetitorCodeMapping)).one().our_product_id == winner
 
 
 def test_incremental_counter_deltas_are_independent_per_historical_list_and_reverse_on_unmap():
@@ -1747,6 +1852,7 @@ def test_manual_confirm_reuses_global_source_key_and_reject_is_source_specific()
             "itemId": source.id,
             "sourceMatchKey": source_match_key(platform="provisor", source_external_key=8888),
             "ourProductId": other.id,
+            "transferFromProductId": product.id,
         },
         db,
         _admin(),

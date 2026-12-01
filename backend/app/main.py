@@ -99,6 +99,7 @@ from .models import (
 from .schemas import (
     CalculatePricesRequest,
     CalculatePricesResponse,
+    CreateProductRequest,
     CreateUniversalListRequest,
     CreateUniversalListResponse,
     UploadExcelResponse,
@@ -311,6 +312,12 @@ from .services.competitors.code_mappings import (
     upsert_code_mapping,
 )
 from .services.competitors.mapping_export import build_sap_provisor_mapping_export
+from .services.product_dictionary_matching import (
+    CATALOG_PREFIX,
+    check_dictionary_mapping_conflict,
+    dictionary_candidates,
+    dictionary_mapping_source,
+)
 from .services.provisor_candidate_search import official_external_search, official_product_candidates
 from .services.provisor_goods import ProvisorGoodsError
 from .services.sap_provisor_matching import (
@@ -8038,21 +8045,29 @@ async def get_competitor_code_mappings_product_catalog_candidates(
     source: str | None = Query(None),
     format_code: str = Query("", alias="format_code"),
     formatCode: str = Query("", alias="formatCode"),
+    dictionary: bool = False,
     limit: int = Query(5, ge=1, le=50),
     db: Session = Depends(get_db),
     current_user: AppUser = Depends(get_current_user),
 ):
+    if dictionary:
+        require_admin_access(current_user)
+        if (source or platform) != "provisor":
+            raise HTTPException(status_code=422, detail="Dictionary matching requires Provisor")
+        if db.get(Product, product_id) is None:
+            raise HTTPException(status_code=404, detail="product not found")
     require_manual_task_read(db, product_id, current_user)
     try:
         requested_platform = source or platform
         if str(requested_platform or "").strip().lower() == "provisor":
             try:
-                return await official_product_candidates(
+                candidates = await official_product_candidates(
                     db=db,
                     product_id=product_id,
                     format_code=format_code or formatCode,
                     limit=limit,
                 )
+                return dictionary_candidates(db, product_id, candidates) if dictionary else candidates
             except ProvisorGoodsError as exc:
                 if not exc.fallback_allowed:
                     raise HTTPException(status_code=502, detail="Provisor goods search was rejected") from exc
@@ -8064,10 +8079,13 @@ async def get_competitor_code_mappings_product_catalog_candidates(
                     platform="provisor",
                     format_code=format_code or formatCode,
                     limit=limit,
+                    dictionary=dictionary,
                 )
+                if dictionary and not fallback:
+                    raise HTTPException(status_code=502, detail="Provisor search unavailable and no local candidates found") from exc
                 for candidate in fallback:
                     candidate["candidateSource"] = "local_fallback"
-                return fallback
+                return dictionary_candidates(db, product_id, fallback) if dictionary else fallback
         return product_catalog_candidates_for_product(
             db=db,
             product_id=product_id,
@@ -8110,6 +8128,42 @@ def search_products_for_mapping(
     current_user: AppUser = Depends(get_current_user),
 ):
     return find_products_for_mapping(db=db, q=q, limit=limit)
+
+
+@app.post("/api/products", status_code=201)
+def create_product(
+    payload: CreateProductRequest,
+    db: Session = Depends(get_db),
+    current_user: AppUser = Depends(require_admin_access),
+):
+    raw_sku = payload.sku.strip()
+    name = payload.name.strip()
+    if not (1 <= len(raw_sku) <= 18 and raw_sku.isascii() and raw_sku.isdecimal()):
+        raise HTTPException(status_code=422, detail="SKU должен содержать от 1 до 18 цифр")
+    if not name or "\x00" in name:
+        raise HTTPException(status_code=422, detail="Укажите корректное наименование товара")
+
+    sku = normalize_sku(raw_sku)
+    duplicate = "Товар с таким SKU уже существует"
+    # Legacy codes can be stored in a different form but still map to the same SAP material.
+    with db.scalars(select(Product.code).execution_options(yield_per=1000)) as codes:
+        if any(normalize_sku(code) == sku for code in codes):
+            raise HTTPException(status_code=409, detail=duplicate)
+
+    product = Product(code=sku, name=name, cost=0)
+    try:
+        db.add(product)
+        db.flush()
+        result = {"productId": product.id, "sku": product.code, "name": product.name}
+        db.commit()
+    except IntegrityError as exc:
+        _raise_conflict_for_integrity_error(db, exc, duplicate)
+
+    logger.info(
+        "[CATALOG_PRODUCT_CREATED] product_id=%s sku=%s user_id=%s",
+        result["productId"], result["sku"], current_user.id,
+    )
+    return result
 
 
 @app.get("/api/vidman/review")
@@ -8683,6 +8737,23 @@ def create_competitor_code_mapping(
     status = str(payload.get("status") or "mapped").strip().lower()
     if status not in {"mapped", "review", "unmapped", "rejected"}:
         raise HTTPException(status_code=400, detail="status must be mapped, review, unmapped or rejected")
+    dictionary = payload.get("dictionaryMatch") is True
+    transfer = payload.get("transferFromProductId")
+    if "transferFromProductId" in payload:
+        require_admin_access(current_user)
+        if type(transfer) is not int or transfer <= 0 or dictionary or platform != "provisor" or status != "mapped":
+            raise HTTPException(status_code=422, detail="A transfer requires the current owner of a mapped Provisor Goods ID")
+    if dictionary:
+        require_admin_access(current_user)
+        if platform != "provisor" or status != "mapped":
+            raise HTTPException(status_code=422, detail="Dictionary matching requires a confirmed Provisor candidate")
+    elif str(payload.get("sourceMatchKey") or payload.get("source_match_key") or "").startswith(CATALOG_PREFIX):
+        raise HTTPException(status_code=422, detail="Dictionary mapping requires dictionaryMatch")
+    if (dictionary or transfer is not None) and db.get_bind().dialect.name == "sqlite":
+        # SQLite has no row locks. Reserve the writer before reading mapping ownership.
+        connection = db.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
     pf = _price_format_for_mapping_request(
         db,
         payload.get("formatCode") or payload.get("format_code"),
@@ -8707,6 +8778,8 @@ def create_competitor_code_mapping(
             raise HTTPException(status_code=400, detail="productId is required for a manual task decision")
         product = db.get(Product, product_id)
         if product is None:
+            if transfer is not None:
+                raise HTTPException(status_code=409, detail="Replacement SKU no longer exists")
             raise HTTPException(status_code=404, detail="product not found")
     _mapping_confirm_timing(
         "product_lookup",
@@ -8719,11 +8792,24 @@ def create_competitor_code_mapping(
 
     stage_started_at = time.perf_counter()
     source_payload = _code_mapping_source_payload(payload, platform, db)
-    if platform == "provisor":
+    dictionary_goods_id = None
+    dictionary_row = dictionary and (payload.get("itemId") or payload.get("item_id")) not in (None, "")
+    if dictionary and not dictionary_row:
+        source_payload = dictionary_mapping_source(db, payload, source_payload, product)
+        dictionary_goods_id = int(source_payload["source_match_key"].removeprefix(CATALOG_PREFIX))
+    elif platform == "provisor":
         goods_id = provisor_goods_id_from_mapping_keys(
             source_external_key=source_payload.get("source_external_key"),
             source_match_key_value=source_payload.get("source_match_key"),
         )
+    canonical_key = f"provisor:{goods_id}"
+    if transfer is not None and (
+        goods_id is None or transfer == product_id
+        or source_payload.get("source_match_key") != canonical_key
+    ):
+        raise HTTPException(status_code=422, detail="A transfer requires a canonical Provisor mapping and distinct SKUs")
+    if transfer is not None and (payload.get("sourceMatchKey") or payload.get("source_match_key")) != canonical_key:
+        raise HTTPException(status_code=409, detail="Provisor Goods ID changed after confirmation")
     _mapping_confirm_timing(
         "source_payload_lookup",
         stage_started_at,
@@ -8736,7 +8822,7 @@ def create_competitor_code_mapping(
     assignment = (
         lock_manual_matching_task(
             db, product_id, current_user, require_unmapped=current_user.role != "admin",
-            provisor_goods_id=goods_id if status == "mapped" else None,
+            provisor_goods_id=(goods_id or dictionary_goods_id) if status == "mapped" else None,
         )
         if product_id is not None else None
     )
@@ -8749,19 +8835,21 @@ def create_competitor_code_mapping(
         affected_rows=1 if assignment is not None else 0,
     )
 
-    product_goods_id_updated = 0
-    if platform == "provisor" and status == "mapped" and product is not None and goods_id is not None:
-        try:
-            assign_primary_goods_id(db, product, goods_id, name=source_payload.get("source_name"))
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        product_goods_id_updated = 1
+    if dictionary:
+        if dictionary_row:
+            source_payload = dictionary_mapping_source(db, payload, source_payload, product)
+        existing = check_dictionary_mapping_conflict(db, product, source_payload)
+        if existing is not None:
+            data = mapping_to_dict(existing, product, db.get(ProductExtra, product.id))
+            data["touchedItems"] = 0
+            return data
 
     stage_started_at = time.perf_counter()
-    existing_mapping = db.scalar(select(CompetitorCodeMapping).where(
+    existing_mappings = db.scalars(select(CompetitorCodeMapping).where(
         CompetitorCodeMapping.platform == platform,
         CompetitorCodeMapping.source_match_key == str(source_payload.get("source_match_key") or ""),
-    ).with_for_update())
+    ).limit(2).with_for_update().execution_options(populate_existing=True)).all()
+    existing_mapping = next(iter(existing_mappings), None)
     _mapping_confirm_timing(
         "existing_mapping_lookup_for_update",
         stage_started_at,
@@ -8772,6 +8860,43 @@ def create_competitor_code_mapping(
     )
     if current_user.role != "admin" and existing_mapping is not None and existing_mapping.our_product_id not in (None, int(product_id)):
         raise HTTPException(status_code=409, detail="source item is already mapped to another product")
+
+    product_goods_id_updated = 0
+    if not dictionary and platform == "provisor" and status == "mapped" and goods_id is not None:
+        if transfer is not None:
+            previous = db.get(Product, transfer, populate_existing=True)
+            if (
+                previous is None or len(existing_mappings) != 1 or existing_mapping.status != "mapped"
+                or existing_mapping.our_product_id != transfer or previous.provisor_goods_id != goods_id
+                or product.provisor_goods_id is not None
+                or db.scalar(select(CompetitorCodeMapping.id).where(
+                    CompetitorCodeMapping.platform == "provisor",
+                    CompetitorCodeMapping.source_match_key == f"provisor:catalog:{goods_id}",
+                    CompetitorCodeMapping.status == "mapped",
+                    CompetitorCodeMapping.our_product_id != product_id,
+                ).limit(1)) is not None
+            ):
+                raise HTTPException(status_code=409, detail="Provisor Goods ID ownership changed or another approval conflicts")
+            previous.provisor_goods_id = None
+            existing_mapping.our_product_id = product_id
+        try:
+            assign_primary_goods_id(db, product, goods_id, name=source_payload.get("source_name"))
+        except ValueError as exc:
+            if transfer is not None:
+                db.rollback()
+            elif (
+                current_user.role == "admin" and len(existing_mappings) == 1
+                and existing_mapping.status == "mapped" and existing_mapping.our_product_id not in (None, product_id)
+                and source_payload.get("source_match_key") == canonical_key
+            ):
+                owner = db.get(Product, existing_mapping.our_product_id)
+                if owner is not None and owner.provisor_goods_id == goods_id and product.provisor_goods_id is None:
+                    raise HTTPException(status_code=409, detail={
+                        "message": str(exc), "transferFromProductId": owner.id,
+                        "ownerSku": owner.code, "targetSku": product.code, "goodsId": str(goods_id),
+                    }) from exc
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        product_goods_id_updated = 1
 
     stage_started_at = time.perf_counter()
     row = upsert_code_mapping(
@@ -8818,6 +8943,8 @@ def create_competitor_code_mapping(
             db=db, mapping=row, product=product, clear=status == "unmapped"
         )
     except ValueError as exc:
+        if transfer is not None:
+            db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     _mapping_confirm_timing(
         "apply_mapping_to_matching_items",

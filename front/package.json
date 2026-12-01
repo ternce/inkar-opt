@@ -7,7 +7,8 @@
     "dev": "vite",
     "check:encoding": "node scripts/check-mojibake.mjs",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:reference-products": "node --test src/app/components/ReferenceProducts.test.mjs"
   },
   "dependencies": {
     "react": "18.3.1",
@@ -72,6 +73,7 @@
     "@types/node": "22.15.3",
     "@tailwindcss/vite": "4.1.12",
     "@vitejs/plugin-react": "4.7.0",
+    "jsdom": "26.1.0",
     "tailwindcss": "4.1.12",
     "vite": "6.3.5"
   },

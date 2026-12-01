@@ -56,6 +56,7 @@ def identity_in(db, column, values):
     return column.in_(values)
 
 
+ROW_PREFIX = "provisor:row:v2:"
 ROW_MAPPING_FIELDS = (
     "filial_id", "provisor_id", "provisor_goods_id", "distributor_goods_id",
     "name", "raw_name", "distributor_goods_name", "raw_manufacturer",
@@ -68,11 +69,11 @@ def row_mapping_key_for_item(item) -> str:
         value = getattr(item, field)
         value = "" if value is None else str(value)
         parts.append(f"{len(value)}:{value}")
-    return f"provisor:row:v2:{item.price_list_id}:{item.id}:" + "".join(parts)
+    return f"{ROW_PREFIX}{item.price_list_id}:{item.id}:" + "".join(parts)
 
 
 def row_mapping_key(item):
-    key = "provisor:row:v2:" + cast(item.price_list_id, String) + ":" + cast(item.id, String) + ":"
+    key = ROW_PREFIX + cast(item.price_list_id, String) + ":" + cast(item.id, String) + ":"
     for field in ROW_MAPPING_FIELDS:
         value = func.coalesce(cast(getattr(item, field), String), "")
         key = key + cast(func.length(value), String) + ":" + value
