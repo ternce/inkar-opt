@@ -12,6 +12,7 @@ from backend.tests.test_matching_cache_foundation_postgres import pg_engine
 from backend.app.db import Base
 from backend.app.models import (
     AppUser, BranchCost, BranchStock, CompetitorCodeMapping, CompetitorPriceList, CompetitorPriceListItem, Product,
+    ProductExtra,
 )
 from backend.app.services import provisor_candidate_search
 from backend.app.services.competitors.code_mappings import apply_manual_mappings_to_items
@@ -67,33 +68,61 @@ def test_create_preserves_catalog_stock_and_cost(catalog, caplog):
     assert response.status_code == 201, response.text
     result = response.json()
     assert result == {"productId": result["productId"], "sku": "000000000000000456", "name": "Новый товар"}
-    assert client.get("/api/products/search", params={"q": result["sku"]}).json()[0]["productId"] == result["productId"]
+    assert client.get("/api/products/search", params={"q": result["sku"]}).json() == [{**result, "manufacturer": ""}]
     assert f"product_id={result['productId']} sku={result['sku']} user_id=1" in caplog.text
     with sessions() as db:
         old = db.get(Product, old_id)
         new = db.get(Product, result["productId"])
         assert (old.code, old.name, old.cost, old.top_rank, old.provisor_goods_id) == ("123", "Existing", 10, 3, 42)
         assert (new.cost, new.top_rank, new.provisor_goods_id) == (0, None, None)
+        assert db.get(ProductExtra, new.id) is None
         assert [(row.product_id, row.stock) for row in db.scalars(select(BranchStock))] == [(old_id, 15)]
         assert [(row.product_id, row.cost) for row in db.scalars(select(BranchCost))] == [(old_id, 20)]
+
+
+@pytest.mark.parametrize(("submitted", "stored"), [("  Maker Ltd  ", "Maker Ltd"), (" \t ", "")])
+def test_create_manufacturer_is_persisted_and_searchable(catalog, submitted, stored):
+    client, sessions, _ = catalog
+    response = client.post("/api/products", json={"sku": "456", "name": "Product", "manufacturer": submitted})
+    assert response.status_code == 201, response.text
+    product = response.json()
+    if stored:
+        assert product["manufacturer"] == stored
+    else:
+        assert "manufacturer" not in product
+    with sessions() as db:
+        extra = db.get(ProductExtra, product["productId"])
+        if stored:
+            assert extra.manufacturer == stored
+        else:
+            assert extra is None
+    assert client.get("/api/products/search", params={"q": product["sku"]}).json() == [
+        {**product, "manufacturer": stored},
+    ]
 
 
 @pytest.mark.parametrize("existing_code", ["000000000000000123", "123", "legacy_src_123"])
 def test_duplicate_sku_rejected_without_updating_existing_product(catalog, existing_code):
     client, sessions, _ = catalog
     with sessions.begin() as db:
-        db.add(Product(code=existing_code, name="", cost=19))
-    response = client.post("/api/products", json={"sku": "123", "name": "Replacement"})
+        existing = Product(code=existing_code, name="", cost=19)
+        db.add(existing)
+        db.flush()
+        db.add(ProductExtra(product_id=existing.id, manufacturer="Existing maker", stock=7))
+    response = client.post("/api/products", json={"sku": "123", "name": "Replacement", "manufacturer": "Other maker"})
     assert response.status_code == 409, response.text
     with sessions() as db:
         existing = db.scalars(select(Product)).one()
         assert (existing.code, existing.name, existing.cost) == (existing_code, "", 19)
+        extra = db.scalars(select(ProductExtra)).one()
+        assert (extra.product_id, extra.manufacturer, extra.stock) == (existing.id, "Existing maker", 7)
 
 
 @pytest.mark.parametrize("payload", [
     {"name": "Product"}, {"sku": "123"}, {"sku": "", "name": "Product"},
     {"sku": "123", "name": " "}, {"sku": "ABC123", "name": "Product"},
     {"sku": "1234567890123456789", "name": "Product"},
+    {"sku": "123", "name": "Product", "manufacturer": "Invalid\x00maker"},
 ])
 def test_invalid_product(catalog, payload):
     client, sessions, _ = catalog

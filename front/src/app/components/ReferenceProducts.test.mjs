@@ -59,14 +59,28 @@ const input = async (node, value) => {
     node.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   });
 };
-const createForm = async () => {
+const createForm = async (manufacturer = '') => {
   await click('Добавить товар');
   await input(container.querySelector('input[inputmode="numeric"]'), '123');
-  await input(container.querySelector('form input:not([inputmode])'), 'Aspirin');
+  const [, nameInput, manufacturerInput] = container.querySelectorAll('form:first-of-type input');
+  await input(nameInput, 'Aspirin');
+  await input(manufacturerInput, manufacturer);
   await click('Сохранить');
 };
 
 const product = { productId: 17, sku: '000000000000000123', name: 'Aspirin' };
+
+test('manual creation submits the manufacturer and displays the saved value', async () => {
+  await exercise(true, (url, options) => {
+    assert.equal(url, '/api/products');
+    assert.deepEqual(JSON.parse(options.body), { sku: '123', name: 'Aspirin', manufacturer: 'Internal Maker' });
+    return { body: { ...product, manufacturer: 'Internal Maker' }, status: 201 };
+  }, async () => {
+    await createForm('  Internal Maker  ');
+    assert.match(container.querySelector('li').textContent, /Производитель · Internal Maker/);
+    assert.equal(container.querySelector('section[aria-label="Сопоставление с Provisor"] p').textContent, 'Производитель · Internal Maker');
+  });
+});
 const official = {
   candidateSource: 'provisor_api', sourceMatchKey: 'provisor:catalog:99',
   goodsId: 99, name: 'Aspirin', confidence: 85, dose: '100 mg', dosageForm: 'tablet', packageCount: 20,

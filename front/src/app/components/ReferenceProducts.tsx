@@ -16,6 +16,7 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
   const [isCreating, setIsCreating] = useState(false);
   const [sku, setSku] = useState('');
   const [name, setName] = useState('');
+  const [manufacturer, setManufacturer] = useState('');
   const [pending, setPending] = useState<'search' | 'save' | null>(null);
   const [searchError, setSearchError] = useState('');
   const [saveError, setSaveError] = useState('');
@@ -58,7 +59,7 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
       const response = await fetch('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sku: sku.trim(), name: name.trim() }),
+        body: JSON.stringify({ sku: sku.trim(), name: name.trim(), manufacturer: manufacturer.trim() || undefined }),
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
@@ -76,6 +77,7 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
       setIsCreating(false);
       setSku('');
       setName('');
+      setManufacturer('');
     } catch {
       setSaveError('Не удалось добавить товар');
     } finally {
@@ -103,12 +105,16 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
               <span>Наименование товара</span>
               <Input required value={name} disabled={pending === 'save'} onChange={(event) => setName(event.target.value)} />
             </label>
+            <label className="space-y-1 text-sm">
+              <span>Производитель</span>
+              <Input value={manufacturer} disabled={pending === 'save'} onChange={(event) => setManufacturer(event.target.value)} />
+            </label>
           </div>
           {saveError && <p role="alert" className="text-sm text-red-700">{saveError}</p>}
           <div className="flex gap-2">
             <Button type="submit" disabled={pending !== null}>{pending === 'save' ? 'Сохранение…' : 'Сохранить'}</Button>
             <Button type="button" variant="outline" disabled={pending === 'save'}
-              onClick={() => { setIsCreating(false); setSku(''); setName(''); setSaveError(''); setDuplicate(false); }}>Отмена</Button>
+              onClick={() => { setIsCreating(false); setSku(''); setName(''); setManufacturer(''); setSaveError(''); setDuplicate(false); }}>Отмена</Button>
           </div>
         </form>
       )}

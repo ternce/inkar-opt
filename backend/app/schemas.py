@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 class CreateProductRequest(BaseModel):
     sku: str
     name: str
+    manufacturer: str | None = None
 
 
 class UploadExcelResponse(BaseModel):

@@ -8138,10 +8138,13 @@ def create_product(
 ):
     raw_sku = payload.sku.strip()
     name = payload.name.strip()
+    manufacturer = (payload.manufacturer or "").strip()
     if not (1 <= len(raw_sku) <= 18 and raw_sku.isascii() and raw_sku.isdecimal()):
         raise HTTPException(status_code=422, detail="SKU должен содержать от 1 до 18 цифр")
     if not name or "\x00" in name:
         raise HTTPException(status_code=422, detail="Укажите корректное наименование товара")
+    if "\x00" in manufacturer:
+        raise HTTPException(status_code=422, detail="Укажите корректное наименование производителя")
 
     sku = normalize_sku(raw_sku)
     duplicate = "Товар с таким SKU уже существует"
@@ -8155,6 +8158,9 @@ def create_product(
         db.add(product)
         db.flush()
         result = {"productId": product.id, "sku": product.code, "name": product.name}
+        if manufacturer:
+            db.add(ProductExtra(product_id=product.id, manufacturer=manufacturer))
+            result["manufacturer"] = manufacturer
         db.commit()
     except IntegrityError as exc:
         _raise_conflict_for_integrity_error(db, exc, duplicate)
