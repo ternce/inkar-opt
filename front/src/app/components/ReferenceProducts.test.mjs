@@ -15,7 +15,11 @@ before(async () => {
   globalThis.document = dom.window.document;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   ({ createRoot } = await import('react-dom/client'));
-  server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+  server = await createServer({
+    server: { middlewareMode: true, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: 'custom',
+  });
   ({ ReferenceProducts } = await server.ssrLoadModule('/src/app/components/ReferenceProducts.tsx'));
 });
 
@@ -83,6 +87,7 @@ test('create opens matching, and a Provisor error leaves the created SKU visible
   }, async (calls) => {
     await createForm();
     assert.match(container.textContent, /товар «Aspirin» добавлен/i);
+    assert.equal(container.querySelector('section[aria-label="Сопоставление с Provisor"] p').textContent, 'Производитель не указан');
     assert.equal(calls.length, 1);
     await click('Найти в Provisor');
     assert.match(container.querySelector('[role="alert"]').textContent, /Provisor недоступен/);
@@ -101,10 +106,10 @@ test('duplicate creation keeps the form and shows the validation error', async (
   });
 });
 
-test('existing SKU search distinguishes sources, shows missing fields, and saves only after explicit confirmation', async () => {
+test('existing SKU search shows the internal manufacturer and saves only after explicit confirmation', async () => {
   await exercise(true, (url, options) => {
-    if (url.startsWith('/api/products/search')) return { body: [product] };
-    if (url.includes('/candidates')) return { body: [official, fallback] };
+    if (url.startsWith('/api/products/search')) return { body: [{ ...product, manufacturer: 'Internal Maker' }] };
+    if (url.includes('/candidates')) return { body: [{ ...official, producer: 'Provisor Maker' }, fallback] };
     assert.equal(url, '/api/competitors/code-mappings');
     assert.deepEqual(JSON.parse(options.body), {
       platform: 'provisor', status: 'mapped', itemId: 33, sourceMatchKey: fallback.sourceMatchKey,
@@ -114,9 +119,12 @@ test('existing SKU search distinguishes sources, shows missing fields, and saves
   }, async (calls) => {
     await input(container.querySelector('input[aria-label="Поиск товаров"]'), '123');
     await click('Найти');
+    assert.match(container.querySelector('li').textContent, /000000000000000123.*Aspirin.*Производитель · Internal Maker/);
     await click('Сопоставление');
+    const panel = container.querySelector('section[aria-label="Сопоставление с Provisor"]');
+    assert.equal(panel.querySelector('p').textContent, 'Производитель · Internal Maker');
     await click('Найти в Provisor');
-    assert.match(container.textContent, /Официальный каталог Provisor.*100 mg.*Goods ID 99.*85%/);
+    assert.match(panel.querySelector('fieldset').textContent, /Официальный каталог Provisor.*100 mg.*Производитель Provisor Maker.*Goods ID 99.*85%/);
     assert.match(container.textContent, /Локальный прайс · Supplier B.*Дозировка —.*Упаковка —.*Goods ID —.*Оценка —/);
     assert.equal(button('Подтвердить сопоставление').disabled, true);
     await act(() => container.querySelectorAll('input[type=radio]')[1].click());
@@ -145,11 +153,11 @@ test('reported conflicts are unselectable and a stale confirmation shows a confl
 });
 
 test('read-only users can search the dictionary but cannot create or match', async () => {
-  await exercise(false, () => ({ body: [product] }), async (calls) => {
+  await exercise(false, () => ({ body: [{ ...product, manufacturer: '   ' }] }), async (calls) => {
     assert.equal(button('Добавить товар'), undefined);
     await input(container.querySelector('input'), '123');
     await click('Найти');
-    assert.match(container.textContent, /Aspirin/);
+    assert.match(container.querySelector('li').textContent, /Aspirin.*Производитель не указан/);
     assert.equal(button('Сопоставление'), undefined);
     assert.equal(calls.length, 1);
   });

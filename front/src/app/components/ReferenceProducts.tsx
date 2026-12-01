@@ -3,7 +3,12 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ProductMatching } from './ReferenceProductMatching';
 
-type CatalogProduct = { productId: number; sku: string; name: string };
+type CatalogProduct = { productId: number; sku: string; name: string; manufacturer?: string | null };
+
+function manufacturerLabel(product: CatalogProduct) {
+  const manufacturer = product.manufacturer?.trim();
+  return manufacturer ? `Производитель · ${manufacturer}` : 'Производитель не указан';
+}
 
 export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
   const [query, setQuery] = useState('');
@@ -108,7 +113,9 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
         </form>
       )}
       {success && <p role="status" className="text-sm text-green-700">{success}</p>}
-      {canCreate && matchingProduct && <ProductMatching key={matchingProduct.productId} product={matchingProduct} />}
+      {canCreate && matchingProduct && (
+        <ProductMatching key={matchingProduct.productId} product={matchingProduct} manufacturerLabel={manufacturerLabel(matchingProduct)} />
+      )}
       <form onSubmit={search} className="flex gap-2">
         <Input aria-label="Поиск товаров" placeholder="SKU или наименование" value={query}
           disabled={pending !== null} onChange={(event) => setQuery(event.target.value)} />
@@ -124,6 +131,7 @@ export function ReferenceProducts({ canCreate }: { canCreate: boolean }) {
             <li key={product.productId} className="flex flex-wrap gap-x-4 py-2">
               <span className="font-mono text-gray-600">{product.sku}</span>
               <span>{product.name}</span>
+              <span className="text-gray-600">{manufacturerLabel(product)}</span>
               {canCreate && <Button type="button" size="sm" variant="ghost"
                 onClick={() => setMatchingProduct(product)}>Сопоставление</Button>}
             </li>

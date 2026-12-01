@@ -33,7 +33,10 @@ async function readResponse(response: Response) {
   return body;
 }
 
-export function ProductMatching({ product }: { product: { productId: number; sku: string; name: string } }) {
+export function ProductMatching({ product, manufacturerLabel }: {
+  product: { productId: number; sku: string; name: string };
+  manufacturerLabel: string;
+}) {
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
   const [selected, setSelected] = useState<Candidate | null>(null);
   const [pending, setPending] = useState<'search' | 'confirm' | null>(null);
@@ -84,7 +87,10 @@ export function ProductMatching({ product }: { product: { productId: number; sku
   return (
     <section className="space-y-3 rounded-md border p-3 text-sm" aria-label="Сопоставление с Provisor">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="font-semibold">Provisor · SKU {product.sku} · {product.name}</h4>
+        <div>
+          <h4 className="font-semibold">Provisor · SKU {product.sku} · {product.name}</h4>
+          <p className="text-gray-600">{manufacturerLabel}</p>
+        </div>
         <Button type="button" size="sm" variant="outline" disabled={pending !== null} onClick={() => void search()}>
           {pending === 'search' ? 'Поиск…' : 'Найти в Provisor'}
         </Button>
