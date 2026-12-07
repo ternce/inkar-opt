@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from datetime import date
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import os
 from pathlib import Path
@@ -33,6 +33,8 @@ class Settings(BaseModel):
     provisor_auto_refresh_keep_last_success: bool
     provisor_auto_refresh_timezone: str
     emit_worker_enabled: bool
+    emit_aktau_provisor_login: str | None = None
+    emit_aktau_provisor_password: str | None = Field(default=None, repr=False)
     emit_filial_ids: list[int]
     emit_temp_dir: str
     emit_download_timeout_seconds: int
@@ -149,6 +151,8 @@ def get_settings() -> Settings:
         provisor_auto_refresh_keep_last_success=env_bool("PROVISOR_AUTO_REFRESH_KEEP_LAST_SUCCESS", True),
         provisor_auto_refresh_timezone=os.getenv("PROVISOR_AUTO_REFRESH_TIMEZONE", os.getenv("TZ", "Asia/Qyzylorda")).strip() or "Asia/Qyzylorda",
         emit_worker_enabled=env_bool("EMIT_WORKER_ENABLED", False),
+        emit_aktau_provisor_login=os.getenv("EMIT_AKTAU_PROVISOR_LOGIN"),
+        emit_aktau_provisor_password=os.getenv("EMIT_AKTAU_PROVISOR_PASSWORD"),
         emit_filial_ids=env_int_list("EMIT_FILIAL_IDS", "1106,1107,1108,1111,1114,1149,8371"),
         emit_temp_dir=os.getenv("EMIT_TEMP_DIR", "/tmp/emit"),
         emit_download_timeout_seconds=max(1, int(os.getenv("EMIT_DOWNLOAD_TIMEOUT_SECONDS", "7200"))),

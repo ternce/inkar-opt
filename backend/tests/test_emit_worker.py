@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
@@ -2444,62 +2446,97 @@ def test_suspicious_low_row_count_fails(tmp_path):
         raise AssertionError("Expected suspicious low row count failure")
 
 
-def test_error_body_reads_only_64kb(monkeypatch, tmp_path):
-    import backend.app.services.emit_worker as emit_worker
+def _mock_emit_provisor(monkeypatch, handler):
+    from backend.app.services import provisor
 
-    class FakeResponse:
-        status_code = 500
-        headers = {}
+    async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs))
+    monkeypatch.setattr(provisor, "_tokens_by_key", {})
+    monkeypatch.setattr(provisor, "_lock", asyncio.Lock())
 
-        def __init__(self):
-            self.bytes_yielded = 0
 
-        async def __aenter__(self):
-            return self
+def test_emit_download_routes_both_filials(monkeypatch, tmp_path):
+    from backend.app.config import get_settings
 
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
+    monkeypatch.setenv("PROVISOR_LOGIN", "existing-login")
+    monkeypatch.setenv("PROVISOR_PASSWORD", "existing-password")
+    monkeypatch.setenv("EMIT_AKTAU_PROVISOR_LOGIN", "aktau-login")
+    monkeypatch.setenv("EMIT_AKTAU_PROVISOR_PASSWORD", "aktau-password")
+    config = EmitConfig.from_settings(get_settings.__wrapped__())
+    config.temp_dir = str(tmp_path)
+    config.min_free_disk_gb = 0
+    accounts = {
+        "existing-login": ("existing-password", "1052"),
+        "aktau-login": ("aktau-password", "1106"),
+    }
+    authenticated = []
 
-        async def aiter_bytes(self, size):
-            for _ in range(100):
-                self.bytes_yielded += 8192
-                yield b"x" * 8192
+    def serve(request):
+        if request.url.path == "/Token/CreateAll":
+            credentials = json.loads(request.content)
+            login = credentials["login"]
+            password, filial_id = accounts[login]
+            assert credentials["password"] == password
+            authenticated.append(filial_id)
+            return httpx.Response(200, json={"accessToken": f"token-{filial_id}", "refreshToken": "refresh"})
 
-    fake_response = FakeResponse()
+        assert request.url.path == "/Price/GetByFilialId"
+        filial_id = request.url.params["filialId"]
+        assert request.headers["Authorization"] == f"Bearer token-{filial_id}"
+        return httpx.Response(200, json=[{"filialId": int(filial_id)}])
 
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
+    _mock_emit_provisor(monkeypatch, serve)
 
-        async def __aenter__(self):
-            return self
+    async def download_both():
+        for filial_id, name in [(1052, "Almaty"), (1106, "Aktau")]:
+            path = await download_emit_filial(config=config, filial_id=filial_id, filial_name=name)
+            assert json.loads(path.read_bytes()) == [{"filialId": filial_id}]
 
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
+    asyncio.run(download_both())
+    assert authenticated == ["1052", "1106"]
 
-        def stream(self, *args, **kwargs):
-            return fake_response
 
-    async def fake_token(**kwargs):
-        return "token"
+@pytest.mark.parametrize("login,password", [(None, None), ("aktau-login", None), (None, "aktau-password"), ("aktau-login", " ")])
+def test_emit_aktau_requires_both_credentials(monkeypatch, tmp_path, login, password):
+    def unexpected_request(request):
+        pytest.fail("Incomplete Aktau credentials must fail before any Provisor request")
 
-    monkeypatch.setattr(emit_worker, "get_access_token", fake_token)
-    monkeypatch.setattr(emit_worker.httpx, "AsyncClient", FakeClient)
+    _mock_emit_provisor(monkeypatch, unexpected_request)
+    config = EmitConfig(
+        temp_dir=str(tmp_path),
+        provisor_login="existing-login",
+        provisor_password="existing-password",
+        aktau_provisor_login=login,
+        aktau_provisor_password=password,
+    )
 
-    try:
-        asyncio.run(
-            download_emit_filial(
-                config=EmitConfig(temp_dir=str(tmp_path), min_free_disk_gb=0),
-                filial_id=1106,
-                filial_name="Emit",
-            )
-        )
-    except RuntimeError as exc:
-        assert "HTTP 500" in str(exc)
-    else:
-        raise AssertionError("Expected download failure")
+    with pytest.raises(RuntimeError, match="filial 1106 requires EMIT_AKTAU_PROVISOR_LOGIN and EMIT_AKTAU_PROVISOR_PASSWORD"):
+        asyncio.run(download_emit_filial(config=config, filial_id=1106, filial_name="Aktau"))
 
-    assert fake_response.bytes_yielded <= 72 * 1024
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_stage", ["authentication", "download"])
+def test_emit_provisor_errors_hide_response_bodies(monkeypatch, tmp_path, failure_stage):
+    def serve(request):
+        if request.url.path == "/Token/CreateAll" and failure_stage == "download":
+            return httpx.Response(200, json={"accessToken": "aktau-token", "refreshToken": "refresh"})
+        return httpx.Response(500, text="aktau-password aktau-token")
+
+    _mock_emit_provisor(monkeypatch, serve)
+    config = EmitConfig(
+        temp_dir=str(tmp_path),
+        min_free_disk_gb=0,
+        aktau_provisor_login="aktau-login",
+        aktau_provisor_password="aktau-password",
+    )
+
+    with pytest.raises(RuntimeError, match=f"filial 1106 .*{failure_stage} failed: HTTP 500$") as error:
+        asyncio.run(download_emit_filial(config=config, filial_id=1106, filial_name="Aktau"))
+
+    assert "aktau-password" not in str(error.value)
+    assert "aktau-token" not in str(error.value)
 
 
 def test_new_row_count_ratio_drop_fails_and_keeps_old_rows(tmp_path):

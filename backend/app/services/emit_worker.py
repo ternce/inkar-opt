@@ -40,7 +40,7 @@ from .competitor_source_config import canonical_competitor_source_key, emit_disp
 from .competitor_persist import _ensure_price_format
 from .pricing_workflow.locks import acquire_transaction_write_locks
 from .manufacturers import _clean_text, _extract_manufacturer_cleaned, _normalize_manufacturer_cleaned, resolve_manufacturer
-from .provisor import get_access_token
+from .provisor import ProvisorRequestError, get_access_token
 from .provisor_auto_refresh import (
     GLOBAL_REFRESH_LOCK_NAME,
     REFRESH_LOCK_LEASE,
@@ -121,7 +121,9 @@ class EmitConfig:
     timezone: str = "Asia/Qyzylorda"
     provisor_base_url: str = "https://api.provisor.kz"
     provisor_login: str | None = None
-    provisor_password: str | None = None
+    provisor_password: str | None = field(default=None, repr=False)
+    aktau_provisor_login: str | None = None
+    aktau_provisor_password: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "EmitConfig":
@@ -146,7 +148,21 @@ class EmitConfig:
             provisor_base_url=settings.provisor_base_url,
             provisor_login=settings.provisor_login,
             provisor_password=settings.provisor_password,
+            aktau_provisor_login=settings.emit_aktau_provisor_login,
+            aktau_provisor_password=settings.emit_aktau_provisor_password,
         )
+
+    def provisor_credentials(self, filial_id: int) -> tuple[str | None, str | None]:
+        if filial_id != 1106:
+            return self.provisor_login, self.provisor_password
+
+        login = (self.aktau_provisor_login or "").strip()
+        password = (self.aktau_provisor_password or "").strip()
+        if not login or not password:
+            raise RuntimeError(
+                "Emit filial 1106 requires EMIT_AKTAU_PROVISOR_LOGIN and EMIT_AKTAU_PROVISOR_PASSWORD"
+            )
+        return login, password
 
 
 @dataclass
@@ -1982,17 +1998,22 @@ def parse_normalize_stage_lightweight(
 
 
 async def download_emit_filial(*, config: EmitConfig, filial_id: int, filial_name: str, job_callback=None) -> Path:
+    login, password = config.provisor_credentials(filial_id)
     temp_dir = Path(config.temp_dir)
     _ensure_free_disk(temp_dir, config.min_free_disk_gb)
     temp_path = temp_dir / f"emit_{filial_id}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex}.json"
     max_bytes = int(config.max_file_size_gb * 1024 ** 3)
     timeout = httpx.Timeout(connect=30.0, read=float(config.download_timeout_seconds), write=30.0, pool=30.0)
-    token = await get_access_token(
-        base_url=config.provisor_base_url,
-        login=config.provisor_login,
-        password=config.provisor_password,
-        timeout_seconds=config.download_timeout_seconds,
-    )
+    try:
+        token = await get_access_token(
+            base_url=config.provisor_base_url,
+            login=login,
+            password=password,
+            timeout_seconds=config.download_timeout_seconds,
+        )
+    except ProvisorRequestError as exc:
+        status = f": HTTP {exc.status_code}" if exc.status_code is not None else ""
+        raise RuntimeError(f"Emit filial {filial_id} Provisor authentication failed{status}") from None
     started = time.perf_counter()
     downloaded = 0
     async with httpx.AsyncClient(base_url=config.provisor_base_url, timeout=timeout) as client:
@@ -2003,15 +2024,7 @@ async def download_emit_filial(*, config: EmitConfig, filial_id: int, filial_nam
             headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache", "Pragma": "no-cache"},
         ) as response:
             if response.status_code >= 400:
-                chunks: list[bytes] = []
-                remaining = 64 * 1024
-                async for chunk in response.aiter_bytes(8192):
-                    if remaining <= 0:
-                        break
-                    chunks.append(chunk[:remaining])
-                    remaining -= len(chunks[-1])
-                text = b"".join(chunks)
-                raise RuntimeError(f"Emit filial {filial_id} download failed: HTTP {response.status_code}: {text[:500]!r}")
+                raise RuntimeError(f"Emit filial {filial_id} download failed: HTTP {response.status_code}")
             content_length = int(response.headers.get("content-length") or 0)
             if content_length > max_bytes:
                 raise RuntimeError(f"Emit source exceeds EMIT_MAX_FILE_SIZE_GB before download: {content_length} bytes")
